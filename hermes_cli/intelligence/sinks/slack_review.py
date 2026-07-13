@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -16,6 +17,7 @@ EDIT_ACTION_ID = "hermes_intelligence_edit"
 REJECT_ACTION_ID = "hermes_intelligence_reject"
 EDIT_MODAL_CALLBACK_ID = "hermes_intelligence_edit_modal"
 SANITIZED_MESSAGE = "Hermes removed this meeting candidate because it contained sensitive credential material."
+MAX_SOURCE_URL_LENGTH = 800
 
 
 class SlackReviewSink:
@@ -84,6 +86,7 @@ def build_review_blocks(plan: PlannedLinearIssue) -> list[dict[str, Any]]:
     reason = _truncate(candidate.reason, 700)
     body = (
         f"*{_escape(plan.title)}*\n"
+        f"{_recording_source_line(plan)}\n"
         f"*Kind:* `{candidate.kind}`  *Confidence:* `{candidate.confidence}`  "
         f"*Sensitivity:* `{candidate.sensitivity}`\n"
         f"*Summary:* {_escape(summary)}\n"
@@ -126,6 +129,27 @@ def build_review_blocks(plan: PlannedLinearIssue) -> list[dict[str, Any]]:
             ],
         },
     ]
+
+
+def _recording_source_line(plan: PlannedLinearIssue) -> str:
+    source_url = _safe_slack_url(plan.source_url)
+    if source_url:
+        return f"*Recording:* <{source_url}|Open recording>"
+    provider = _escape_source_reference(plan.source_provider or "unknown")
+    external_id = _escape_source_reference(plan.source_external_id or "unknown")
+    return f"*Recording:* {provider}:{external_id} (link unavailable)"
+
+
+def _safe_slack_url(value: str | None) -> str | None:
+    text = str(value or "").strip()
+    parsed = urllib.parse.urlsplit(text)
+    if len(text) > MAX_SOURCE_URL_LENGTH or parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return None
+    return text.replace("<", "%3C").replace(">", "%3E").replace("|", "%7C")
+
+
+def _escape_source_reference(value: str) -> str:
+    return _escape(value).replace("`", "'")
 
 
 def build_edit_modal(review, *, channel: str, ts: str) -> dict[str, Any]:
