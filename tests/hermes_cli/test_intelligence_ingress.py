@@ -31,7 +31,7 @@ from hermes_cli.intelligence.normalizer import normalize_recording
 from hermes_cli.intelligence.planner import candidate_key, plan_linear_issues
 from hermes_cli.intelligence.runner import IntelligenceRunner
 from hermes_cli.intelligence.sinks.linear import LinearSink
-from hermes_cli.intelligence.sinks.slack_review import SlackReviewSink
+from hermes_cli.intelligence.sinks.slack_review import SlackReviewSink, build_review_blocks
 
 
 def _fake_slack_secret() -> str:
@@ -2063,7 +2063,12 @@ def test_slack_review_sink_posts_interactive_review_message():
         SourceRecording(
             provider="granola",
             external_id="note-1",
-            raw={"id": "note-1", "title": "Client call", "transcript": [{"text": "Follow up.", "start_time": 12}]},
+            raw={
+                "id": "note-1",
+                "title": "Client call",
+                "web_url": "https://app.granola.ai/t/notes/note-1",
+                "transcript": [{"text": "Follow up.", "start_time": 12}],
+            },
         )
     )
     plan = plan_linear_issues(
@@ -2089,6 +2094,7 @@ def test_slack_review_sink_posts_interactive_review_message():
     assert calls[0][2]["channel"] == "C123"
     blocks = calls[0][2]["blocks"]
     assert len(blocks) == 3
+    assert "<https://app.granola.ai/t/notes/note-1|Open recording>" in blocks[0]["text"]["text"]
     assert blocks[1]["type"] == "actions"
     assert [element["action_id"] for element in blocks[1]["elements"]] == [
         "hermes_intelligence_approve",
@@ -2097,6 +2103,71 @@ def test_slack_review_sink_posts_interactive_review_message():
     ]
     assert all(element["value"] == plan.candidate_key for element in blocks[1]["elements"])
     assert f"hermes intelligence approve {plan.candidate_key}" in blocks[2]["elements"][0]["text"]
+
+
+def test_slack_review_blocks_fall_back_to_source_reference_without_valid_url():
+    candidate = CandidateItem(
+        kind="action_item",
+        title="File follow-up ticket",
+        summary="File the requested follow-up ticket.",
+        reason="The team explicitly requested it.",
+        confidence="high",
+        sensitivity="normal",
+        source_refs=(SourceRef(provider="granola", external_id="note-1"),),
+    )
+    packet = normalize_recording(
+        SourceRecording(
+            provider="granola",
+            external_id="note-1",
+            raw={"id": "note-1", "title": "Client call", "url": "javascript:alert(1)"},
+        )
+    )
+    plan = plan_linear_issues(
+        packet,
+        [candidate],
+        linear_config=IntelligenceLinearConfig(team_key="TRUE"),
+    )[0]
+
+    text = build_review_blocks(plan)[0]["text"]["text"]
+
+    assert "granola:note-1 (link unavailable)" in text
+    assert "javascript:" not in text
+
+
+def test_slack_review_blocks_encode_link_metacharacters_and_reject_oversized_urls():
+    candidate = CandidateItem(
+        kind="action_item",
+        title="File follow-up ticket",
+        summary="File the requested follow-up ticket.",
+        reason="The team explicitly requested it.",
+        confidence="high",
+        sensitivity="normal",
+        source_refs=(SourceRef(provider="granola", external_id="note-1"),),
+    )
+
+    def rendered_recording_line(url, external_id="note-1"):
+        packet = normalize_recording(
+            SourceRecording(
+                provider="granola",
+                external_id=external_id,
+                raw={"id": external_id, "title": "Client call", "url": url},
+            )
+        )
+        plan = plan_linear_issues(
+            packet,
+            [candidate],
+            linear_config=IntelligenceLinearConfig(team_key="TRUE"),
+        )[0]
+        return build_review_blocks(plan)[0]["text"]["text"].splitlines()[1]
+
+    encoded = rendered_recording_line("https://notes.example/note-1|<https://evil.example|click>")
+    oversized = rendered_recording_line("https://notes.example/" + "x" * 800, "note`break")
+
+    assert encoded == (
+        "*Recording:* "
+        "<https://notes.example/note-1%7C%3Chttps://evil.example%7Cclick%3E|Open recording>"
+    )
+    assert oversized == "*Recording:* granola:note'break (link unavailable)"
 
 
 def test_slack_review_sink_requires_configured_channel():

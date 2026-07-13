@@ -145,7 +145,9 @@ def normalize_recording(recording: SourceRecording) -> MeetingPacket:
     participants = _extract_participants(raw)
     transcript = _extract_transcript_blocks(raw)
     notes = _extract_note_blocks(raw)
-    source_url = normalize_text(raw.get("url") or raw.get("source_url") or raw.get("public_url")) or None
+    source_url = normalize_text(
+        raw.get("url") or raw.get("source_url") or raw.get("public_url") or raw.get("web_url")
+    ) or None
     content_payload = {
         "title": title,
         "participants": participants,
