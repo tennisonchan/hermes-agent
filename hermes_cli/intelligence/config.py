@@ -72,6 +72,14 @@ def _as_int(value: Any, default: int) -> int:
     return parsed if parsed > 0 else default
 
 
+def _as_identifier(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return str(value).upper()
+    return str(value).strip() or None
+
+
 def _as_str_tuple(value: Any, default: tuple[str, ...]) -> tuple[str, ...]:
     if value is None:
         return default
@@ -92,7 +100,7 @@ def load_intelligence_config(raw_config: dict[str, Any] | None = None) -> Intell
 
     raw_linear = raw.get("linear") if isinstance(raw.get("linear"), dict) else {}
     linear = IntelligenceLinearConfig(
-        team_key=str(raw_linear.get("team_key")).strip() if raw_linear.get("team_key") else None,
+        team_key=_as_identifier(raw_linear.get("team_key")),
         project_name=str(raw_linear.get("project_name")).strip() if raw_linear.get("project_name") else None,
         state_name=str(raw_linear.get("state_name") or "Triage").strip() or "Triage",
         issue_label_names=_as_str_tuple(raw_linear.get("issue_label_names"), ("hermes-intelligence",)),
