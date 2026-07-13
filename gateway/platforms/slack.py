@@ -96,6 +96,8 @@ class SlackAdapter(BasePlatformAdapter):
         # Track pending approval message_ts → resolved flag to prevent
         # double-clicks on approval buttons.
         self._approval_resolved: Dict[str, bool] = {}
+        self._intelligence_review_resolved: set[str] = set()
+        self._INTELLIGENCE_REVIEW_RESOLVED_MAX = 5000
         # Track timestamps of messages sent by the bot so we can respond
         # to thread replies even without an explicit @mention.
         self._bot_message_ts: set = set()
@@ -215,6 +217,7 @@ class SlackAdapter(BasePlatformAdapter):
                 "hermes_deny",
             ):
                 self._app.action(_action_id)(self._handle_approval_action)
+            self._register_intelligence_review_handlers()
 
             # Start Socket Mode handler in background
             self._handler = AsyncSocketModeHandler(self._app, app_token)
@@ -1398,6 +1401,178 @@ class SlackAdapter(BasePlatformAdapter):
             logger.error("Failed to resolve gateway approval from Slack button: %s", exc)
 
         # (approval state already consumed by atomic pop above)
+
+    def _register_intelligence_review_handlers(self) -> None:
+        """Register meeting-candidate review actions on the Slack app."""
+        from hermes_cli.intelligence.sinks.slack_review import (
+            APPROVE_ACTION_ID,
+            EDIT_ACTION_ID,
+            EDIT_MODAL_CALLBACK_ID,
+            REJECT_ACTION_ID,
+        )
+
+        for action_id in (APPROVE_ACTION_ID, EDIT_ACTION_ID, REJECT_ACTION_ID):
+            self._app.action(action_id)(self._handle_intelligence_review_action)
+        self._app.view(EDIT_MODAL_CALLBACK_ID)(self._handle_intelligence_edit_submission)
+
+    async def _handle_intelligence_review_action(self, ack, body, action) -> None:
+        """Approve, reject, or open an editor for a meeting candidate."""
+        await ack()
+        user = body.get("user", {})
+        if not self._is_intelligence_reviewer(str(user.get("id") or "")):
+            logger.warning(
+                "[Slack] Unauthorized intelligence review action by %s (%s)",
+                user.get("name", "unknown"),
+                user.get("id", ""),
+            )
+            return
+
+        from hermes_cli.intelligence.sinks.slack_review import (
+            APPROVE_ACTION_ID,
+            EDIT_ACTION_ID,
+            REJECT_ACTION_ID,
+            build_edit_modal,
+            build_resolved_blocks,
+        )
+
+        action_id = str(action.get("action_id") or "")
+        candidate_key = str(action.get("value") or "")
+        channel_id = str(body.get("channel", {}).get("id") or "")
+        message = body.get("message", {})
+        message_ts = str(message.get("ts") or "")
+        client = self._get_client(channel_id)
+        resolution_key = f"{channel_id}:{message_ts}"
+        resolves_review = action_id in {APPROVE_ACTION_ID, REJECT_ACTION_ID}
+        if resolves_review:
+            if resolution_key in self._intelligence_review_resolved:
+                return
+            self._intelligence_review_resolved.add(resolution_key)
+            if len(self._intelligence_review_resolved) > self._INTELLIGENCE_REVIEW_RESOLVED_MAX:
+                self._intelligence_review_resolved.pop()
+
+        try:
+            if action_id == EDIT_ACTION_ID:
+                review = await asyncio.to_thread(
+                    self._run_intelligence_operation,
+                    "load",
+                    candidate_key,
+                )
+                if review is None or review.status != "pending":
+                    raise RuntimeError(f"Meeting candidate is not pending: {candidate_key}")
+                await client.views_open(
+                    trigger_id=body.get("trigger_id", ""),
+                    view=build_edit_modal(review, channel=channel_id, ts=message_ts),
+                )
+                return
+
+            if action_id == APPROVE_ACTION_ID:
+                write = await asyncio.to_thread(
+                    self._run_intelligence_operation,
+                    "approve",
+                    candidate_key,
+                )
+                issue = write.external_id
+                if write.external_url:
+                    issue = f"<{write.external_url}|{issue}>"
+                status = f"Approved by {user.get('name', 'unknown')}; created {issue}"
+            elif action_id == REJECT_ACTION_ID:
+                await asyncio.to_thread(
+                    self._run_intelligence_operation,
+                    "reject",
+                    candidate_key,
+                )
+                status = f"Rejected by {user.get('name', 'unknown')}"
+            else:
+                raise ValueError(f"Unknown intelligence review action: {action_id}")
+
+            await client.chat_update(
+                channel=channel_id,
+                ts=message_ts,
+                text=status,
+                blocks=build_resolved_blocks(message, status),
+            )
+        except Exception as exc:  # noqa: BLE001
+            if resolves_review:
+                self._intelligence_review_resolved.discard(resolution_key)
+            logger.error("[Slack] Intelligence review action failed: %s", exc, exc_info=True)
+            try:
+                await client.chat_postEphemeral(
+                    channel=channel_id,
+                    user=str(user.get("id") or ""),
+                    text="The meeting review action could not be completed. Please try again.",
+                )
+            except Exception as notify_exc:  # noqa: BLE001
+                logger.warning("[Slack] Failed to report intelligence review error: %s", notify_exc)
+
+    async def _handle_intelligence_edit_submission(self, ack, body) -> None:
+        """Persist edited candidate fields and refresh the review message."""
+        user = body.get("user", {})
+        if not self._is_intelligence_reviewer(str(user.get("id") or "")):
+            await ack()
+            logger.warning(
+                "[Slack] Unauthorized intelligence review edit by %s (%s)",
+                user.get("name", "unknown"),
+                user.get("id", ""),
+            )
+            return
+
+        from hermes_cli.intelligence.sinks.slack_review import (
+            build_review_blocks,
+            parse_edit_submission,
+        )
+
+        try:
+            metadata, fields = parse_edit_submission(body.get("view", {}))
+            missing = [name for name, value in fields.items() if not value]
+            if missing:
+                await ack(
+                    response_action="errors",
+                    errors={name: "This field is required." for name in missing},
+                )
+                return
+            await ack()
+            review = await asyncio.to_thread(
+                self._run_intelligence_operation,
+                "edit",
+                str(metadata.get("candidate_key") or ""),
+                **fields,
+            )
+            channel_id = str(metadata.get("channel") or "")
+            await self._get_client(channel_id).chat_update(
+                channel=channel_id,
+                ts=str(metadata.get("ts") or ""),
+                text=f"Hermes meeting candidate: {review.plan.title}",
+                blocks=build_review_blocks(review.plan),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.error("[Slack] Intelligence review edit failed: %s", exc, exc_info=True)
+
+    @staticmethod
+    def _is_intelligence_reviewer(user_id: str) -> bool:
+        allowed_csv = os.getenv("SLACK_ALLOWED_USERS", "").strip()
+        if not allowed_csv:
+            return False
+        allowed_ids = {item.strip() for item in allowed_csv.split(",") if item.strip()}
+        return "*" in allowed_ids or user_id in allowed_ids
+
+    @staticmethod
+    def _run_intelligence_operation(operation: str, candidate_key: str, **fields):
+        from hermes_cli.intelligence.config import load_intelligence_config
+        from hermes_cli.intelligence.runner import IntelligenceRunner
+
+        runner = IntelligenceRunner(load_intelligence_config(), adapters={})
+        try:
+            if operation == "load":
+                return runner.ledger.review_item_for(candidate_key)
+            if operation == "approve":
+                return runner.approve_review(candidate_key)
+            if operation == "reject":
+                return runner.reject_review(candidate_key)
+            if operation == "edit":
+                return runner.edit_review(candidate_key, **fields)
+            raise ValueError(f"Unknown intelligence review operation: {operation}")
+        finally:
+            runner.ledger.close()
 
     # ----- Thread context fetching -----
 
