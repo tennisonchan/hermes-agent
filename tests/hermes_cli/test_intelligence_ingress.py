@@ -2336,6 +2336,9 @@ def test_config_defaults_and_source_resolution_are_fail_closed():
     assert review_cfg.slack.channel == "C123"
     assert review_cfg.slack.review_before_linear is True
 
+    yaml_boolean_cfg = load_intelligence_config({"intelligence": {"linear": {"team_key": True}}})
+    assert yaml_boolean_cfg.linear.team_key == "TRUE"
+
 
 def test_cli_run_create_linear_dry_run_keeps_runner_in_dry_run(monkeypatch):
     calls = []
