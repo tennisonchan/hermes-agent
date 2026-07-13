@@ -142,6 +142,38 @@ def test_aiagent_reuses_existing_errors_log_handler():
             root_logger.addHandler(handler)
 
 
+@pytest.mark.parametrize("reason", ["preflight", "non_retryable_client_error", "max_retries_exhausted"])
+def test_ephemeral_agent_never_writes_api_request_dump(agent, tmp_path, monkeypatch, capsys, reason):
+    agent.persist_session = False
+    agent.logs_dir = tmp_path
+    monkeypatch.setenv("HERMES_DUMP_REQUESTS", "1")
+    monkeypatch.setenv("HERMES_DUMP_REQUEST_STDOUT", "1")
+
+    result = agent._dump_api_request_debug(
+        {"messages": [{"role": "user", "content": "confidential meeting transcript"}]},
+        reason=reason,
+        error=RuntimeError("synthetic failure"),
+    )
+
+    assert result is None
+    assert list(tmp_path.glob("request_dump_*.json")) == []
+    assert "confidential meeting transcript" not in capsys.readouterr().out
+
+
+def test_ephemeral_agent_never_saves_trajectory(agent):
+    agent.persist_session = False
+    agent.save_trajectories = True
+
+    with patch("run_agent._save_trajectory_to_file") as save_trajectory:
+        agent._save_trajectory(
+            [{"role": "user", "content": "confidential meeting transcript"}],
+            "confidential meeting transcript",
+            True,
+        )
+
+    save_trajectory.assert_not_called()
+
+
 class TestProviderModelNormalization:
     def test_aiagent_strips_matching_native_provider_prefix(self):
         with (
@@ -1875,6 +1907,41 @@ class TestRunConversation:
         assert result["final_response"] == "Final answer"
         assert result["completed"] is True
 
+    def test_ephemeral_conversation_redacts_user_input_from_logs(self, agent, caplog):
+        self._setup_agent(agent)
+        agent.persist_session = False
+        agent.client.chat.completions.create.return_value = _mock_response(content="[]", finish_reason="stop")
+
+        with (
+            caplog.at_level(logging.INFO, logger="run_agent"),
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            agent.run_conversation("confidential meeting transcript token")
+
+        conversation_logs = [record.getMessage() for record in caplog.records if "conversation turn:" in record.getMessage()]
+        assert conversation_logs
+        assert all("confidential meeting transcript" not in message for message in conversation_logs)
+        assert any("[ephemeral input redacted]" in message for message in conversation_logs)
+
+    def test_ephemeral_conversation_skips_content_bearing_plugin_hooks(self, agent):
+        self._setup_agent(agent)
+        agent.persist_session = False
+        agent.client.chat.completions.create.return_value = _mock_response(content="[]", finish_reason="stop")
+
+        with (
+            patch("hermes_cli.plugins.invoke_hook", return_value=[]) as invoke_hook,
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            agent.run_conversation("confidential meeting transcript")
+
+        hook_names = [call.args[0] for call in invoke_hook.call_args_list]
+        assert "pre_llm_call" not in hook_names
+        assert "post_llm_call" not in hook_names
+
     def test_tool_calls_then_stop(self, agent):
         self._setup_agent(agent)
         tc = _mock_tool_call(name="web_search", arguments="{}", call_id="c1")
@@ -2415,6 +2482,26 @@ class TestRunConversation:
         second_call_messages = agent.client.chat.completions.create.call_args_list[1].kwargs["messages"]
         assert second_call_messages[-1]["role"] == "user"
         assert "truncated by the output length limit" in second_call_messages[-1]["content"]
+
+    def test_ephemeral_length_continuation_never_writes_session_log(self, agent, tmp_path):
+        self._setup_agent(agent)
+        agent.persist_session = False
+        agent.session_log_file = tmp_path / "session.json"
+        first = _mock_response(content="Confidential partial response", finish_reason="length")
+        second = _mock_response(content=" completed", finish_reason="stop")
+        agent.client.chat.completions.create.side_effect = [first, second]
+
+        with (
+            patch("run_agent.atomic_json_write") as atomic_write,
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("confidential meeting transcript")
+
+        assert result["final_response"] == "Confidential partial response completed"
+        atomic_write.assert_not_called()
+        assert not agent.session_log_file.exists()
 
     def test_ollama_glm_stop_after_tools_without_terminal_boundary_requests_continuation(self, agent):
         """Ollama-hosted GLM responses can misreport truncated output as stop."""

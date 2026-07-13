@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import io
+import json
 import sqlite3
+import sys
 from contextlib import nullcontext
+from dataclasses import asdict
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -20,13 +24,22 @@ from hermes_cli.intelligence.config import (
     load_intelligence_config,
 )
 from hermes_cli.intelligence.interpreter import LLMInterpreter
+from hermes_cli.intelligence import interpreter_worker
 from hermes_cli.intelligence.ledger import IntelligenceLedger
 from hermes_cli.intelligence.models import CandidateItem, RunResult, SinkWrite, SourceRecording, SourceRecordingRef, SourceRef
 from hermes_cli.intelligence.normalizer import normalize_recording
-from hermes_cli.intelligence.planner import plan_linear_issues
+from hermes_cli.intelligence.planner import candidate_key, plan_linear_issues
 from hermes_cli.intelligence.runner import IntelligenceRunner
 from hermes_cli.intelligence.sinks.linear import LinearSink
 from hermes_cli.intelligence.sinks.slack_review import SlackReviewSink
+
+
+def _fake_slack_secret() -> str:
+    return "-".join(("xoxb", "123456789012", "123456789012", "abcdefghijklmnopqrstuvwx"))
+
+
+def _fake_model_secret() -> str:
+    return "".join(("sk-", "proj-", "abcdefghijklmnopqrstuvwxyz123456"))
 
 
 class FakeAdapter:
@@ -159,6 +172,27 @@ def test_granola_adapter_uses_public_api_contract():
     ]
 
 
+def test_granola_adapter_does_not_treat_creation_time_as_completion():
+    class Client:
+        def get_json(self, path, params=None):
+            return {
+                "notes": [
+                    {"id": "still-processing", "title": "Live meeting", "created_at": "2026-07-07T12:00:00Z"},
+                    {
+                        "id": "completed-note",
+                        "title": "Completed meeting",
+                        "created_at": "2026-07-07T12:00:00Z",
+                        "updated_at": "2026-07-07T13:00:00Z",
+                    },
+                ]
+            }
+
+    refs = GranolaAdapter(client=Client()).list_completed(limit=20)
+
+    assert [ref.external_id for ref in refs] == ["completed-note"]
+    assert refs[0].completed_at == datetime(2026, 7, 7, 13, tzinfo=timezone.utc)
+
+
 def test_grain_adapter_uses_public_api_contract_and_transcript_fetch():
     client = RecordingSourceClient()
     adapter = GrainAdapter(client=client)
@@ -173,6 +207,74 @@ def test_grain_adapter_uses_public_api_contract_and_transcript_fetch():
         ("POST", "/recordings/rec-1", {"include": {"participants": True}}),
         ("GET", "/recordings/rec-1/transcript.json", None),
     ]
+
+
+def test_grain_adapter_requires_end_datetime_before_returning_recording():
+    class Client:
+        def post_json(self, path, body=None):
+            return {
+                "recordings": [
+                    {"id": "still-recording", "title": "Live meeting", "created_at": "2026-07-07T12:00:00Z"},
+                    {
+                        "id": "completed-recording",
+                        "title": "Completed meeting",
+                        "start_datetime": "2026-07-07T12:00:00Z",
+                        "end_datetime": "2026-07-07T13:00:00Z",
+                    },
+                ]
+            }
+
+    refs = GrainAdapter(client=Client()).list_completed(limit=20)
+
+    assert [ref.external_id for ref in refs] == ["completed-recording"]
+    assert refs[0].completed_at == datetime(2026, 7, 7, 13, tzinfo=timezone.utc)
+
+
+def test_recurring_grain_meetings_use_public_start_datetime_for_distinct_identity():
+    common = {
+        "title": "Weekly integration review",
+        "participants": ["client@example.com", "pm@example.com"],
+        "transcript": [{"text": "Configure the integration.", "start_time": 18}],
+    }
+    first = normalize_recording(
+        SourceRecording(
+            "grain",
+            "grain-recording-1",
+            {
+                "id": "grain-recording-1",
+                "start_datetime": "2026-07-07T12:00:00Z",
+                "end_datetime": "2026-07-07T13:00:00Z",
+                **common,
+            },
+        )
+    )
+    second = normalize_recording(
+        SourceRecording(
+            "grain",
+            "grain-recording-2",
+            {
+                "id": "grain-recording-2",
+                "start_datetime": "2026-07-14T12:00:00Z",
+                "end_datetime": "2026-07-14T13:00:00Z",
+                **common,
+            },
+        )
+    )
+    candidate = CandidateItem(
+        kind="action_item",
+        title="Configure integration",
+        summary="Configure the integration.",
+        reason="Meeting follow-up.",
+        confidence="high",
+        sensitivity="normal",
+        stable_id="integration-action",
+        source_refs=(SourceRef(provider="grain", external_id="recording", timestamp=18),),
+    )
+
+    assert first.started_at == datetime(2026, 7, 7, 12, tzinfo=timezone.utc)
+    assert second.started_at == datetime(2026, 7, 14, 12, tzinfo=timezone.utc)
+    assert first.duplicate_group_key != second.duplicate_group_key
+    assert candidate_key(first, candidate) != candidate_key(second, candidate)
 
 
 def test_runner_reuses_sanitized_candidates_for_unchanged_recording(tmp_path):
@@ -215,6 +317,69 @@ def test_runner_reuses_sanitized_candidates_for_unchanged_recording(tmp_path):
     assert interpreter.calls == 1
 
 
+def test_forced_reinterpretation_preserves_prior_candidate_version_and_sink_record(tmp_path):
+    raw = {
+        "id": "granola-note-1",
+        "title": "Integration review",
+        "completed_at": "2026-07-07T12:00:00Z",
+        "transcript": [{"text": "Configure the integration."}],
+    }
+    refs = (SourceRef(provider="granola", external_id="granola-note-1", timestamp=4),)
+    versions = [
+        [
+            CandidateItem(
+                kind="action_item",
+                title="Configure integration",
+                summary="Configure the first integration scope.",
+                reason="Meeting follow-up.",
+                confidence="high",
+                sensitivity="normal",
+                stable_id="integration-action",
+                source_refs=refs,
+            )
+        ],
+        [
+            CandidateItem(
+                kind="action_item",
+                title="Configure integration",
+                summary="Configure the corrected integration scope.",
+                reason="Operator-requested reinterpretation.",
+                confidence="high",
+                sensitivity="normal",
+                stable_id="integration-action",
+                source_refs=refs,
+            )
+        ],
+    ]
+    ledger = IntelligenceLedger(tmp_path / "ledger.sqlite")
+    interpreter = SequenceInterpreter(versions)
+    runner = IntelligenceRunner(
+        IntelligenceConfig(linear=IntelligenceLinearConfig(team_key="TRUE")),
+        adapters={"granola": FakeAdapter("granola", raw)},
+        interpreter=interpreter,
+        ledger=ledger,
+    )
+
+    runner.run_once(sources=("granola",), dry_run=True)
+    packet = normalize_recording(SourceRecording("granola", "granola-note-1", raw))
+    first_key = candidate_key(packet, versions[0][0])
+    ledger.record_sink_write(
+        SinkWrite("linear", first_key, "TRUE-123", "https://linear/TRUE-123", "created")
+    )
+    runner.run_once(sources=("granola",), dry_run=True, force_reinterpret=True)
+
+    rows = ledger.conn.execute(
+        "SELECT summary FROM candidate_items WHERE meeting_key = ? ORDER BY interpretation_version",
+        (packet.meeting_key,),
+    ).fetchall()
+    assert [row["summary"] for row in rows] == [
+        "Configure the first integration scope.",
+        "Configure the corrected integration scope.",
+    ]
+    assert ledger.sink_write_for("linear", first_key).external_id == "TRUE-123"
+    assert ledger.candidates_for_packet(packet)[0].summary == "Configure the corrected integration scope."
+
+
 def test_daemon_baseline_skips_existing_recordings_and_processes_only_new_ones(tmp_path):
     existing = {
         "id": "note-existing",
@@ -250,6 +415,36 @@ def test_daemon_baseline_skips_existing_recordings_and_processes_only_new_ones(t
     assert repeated.processed == 0
     assert adapter.fetch_calls == 1
     assert interpreter.calls == 1
+
+
+def test_daemon_baseline_skips_unsafe_title_without_blocking_startup_or_repoll(tmp_path):
+    leaked = _fake_slack_secret()
+    raw = {
+        "id": "note-unsafe-title",
+        "title": f"Integration credentials {leaked}",
+        "completed_at": "2026-07-07T12:00:00Z",
+        "transcript": "Do not process this meeting.",
+    }
+    adapter = FakeAdapter("granola", raw)
+    ledger = IntelligenceLedger(tmp_path / "ledger.sqlite")
+    runner = IntelligenceRunner(
+        IntelligenceConfig(linear=IntelligenceLinearConfig(team_key="TRUE")),
+        adapters={"granola": adapter},
+        interpreter=FakeInterpreter([]),
+        ledger=ledger,
+    )
+
+    runner.initialize_sources(("granola",), limit=20)
+    first_poll = runner.run_once(sources=("granola",), dry_run=True, new_only=True)
+    second_poll = runner.run_once(sources=("granola",), dry_run=True, new_only=True)
+
+    assert ledger.source_poll_initialized("granola") is True
+    assert first_poll.processed == 0
+    assert first_poll.errors == ()
+    assert second_poll.errors == ()
+    assert adapter.fetch_calls == 0
+    database_dump = "\n".join(ledger.conn.iterdump())
+    assert leaked not in database_dump
 
 
 def test_run_daemon_initializes_sources_before_new_only_polling(monkeypatch):
@@ -420,6 +615,56 @@ def test_approve_pending_review_creates_linear_once(tmp_path):
     assert second.external_id == "TRUE-1"
     assert len(linear_sink.created) == 1
     assert ledger.review_item_for(candidate_key).status == "created"
+    lineage = ledger.conn.execute(
+        "SELECT meeting_key, content_hash, interpretation_version FROM review_items WHERE candidate_key = ?",
+        (candidate_key,),
+    ).fetchone()
+    assert all(value is not None for value in lineage)
+
+
+def test_approve_review_rejects_legacy_secret_plan_before_linear_write(tmp_path):
+    packet = normalize_recording(
+        SourceRecording(
+            provider="granola",
+            external_id="legacy-note",
+            raw={"id": "legacy-note", "title": "Legacy note", "transcript": "Create a ticket."},
+        )
+    )
+    candidate = CandidateItem(
+        kind="action_item",
+        title="Create ticket",
+        summary="Create the approved ticket.",
+        reason="Meeting follow-up.",
+        confidence="high",
+        sensitivity="normal",
+        source_refs=(SourceRef(provider="granola", external_id="legacy-note"),),
+    )
+    plan = plan_linear_issues(packet, [candidate], linear_config=IntelligenceLinearConfig(team_key="TRUE"))[0]
+    ledger = IntelligenceLedger(tmp_path / "ledger.sqlite")
+    review_write = SinkWrite("slack_review", plan.candidate_key, "C123:1.0", None)
+    ledger.record_review_item(plan, review_write)
+    payload = asdict(plan)
+    payload["body"] = f"api_key={_fake_model_secret()}"
+    payload["candidate"]["summary"] = f"api_key={_fake_model_secret()}"
+    ledger.conn.execute(
+        "UPDATE review_items SET plan_json = ? WHERE candidate_key = ?",
+        (json.dumps(payload, sort_keys=True), plan.candidate_key),
+    )
+    ledger.conn.commit()
+    linear = FakeLinearSink()
+    runner = IntelligenceRunner(
+        IntelligenceConfig(linear=IntelligenceLinearConfig(team_key="TRUE")),
+        adapters={},
+        ledger=ledger,
+        linear_sink=linear,
+    )
+
+    with pytest.raises(ValueError, match="review plan contains credential or secret material"):
+        runner.approve_review(plan.candidate_key)
+
+    assert linear.created == []
+    assert ledger.review_item_for(plan.candidate_key).status == "pending"
+    assert ledger.sink_write_for("linear", plan.candidate_key) is None
 
 
 def test_approve_review_claim_blocks_overlapping_cross_instance_creation(tmp_path):
@@ -472,6 +717,24 @@ def test_approve_review_claim_blocks_overlapping_cross_instance_creation(tmp_pat
     assert write.external_id == "TRUE-1"
     assert len(sink.created) == 1
     assert second_runner.ledger.review_item_for(plan.candidate_key).status == "created"
+
+
+def test_approve_review_reuses_existing_linear_write_when_review_row_is_missing(tmp_path):
+    ledger = IntelligenceLedger(tmp_path / "ledger.sqlite")
+    write = SinkWrite("linear", "candidate-existing", "TRUE-123", "https://linear/TRUE-123")
+    ledger.record_sink_write(write)
+    linear = FakeLinearSink()
+    runner = IntelligenceRunner(
+        IntelligenceConfig(linear=IntelligenceLinearConfig(team_key="TRUE")),
+        adapters={},
+        ledger=ledger,
+        linear_sink=linear,
+    )
+
+    result = runner.approve_review("candidate-existing")
+
+    assert result == write
+    assert linear.created == []
 
 
 def test_reject_pending_review_prevents_linear_creation(tmp_path):
@@ -749,8 +1012,63 @@ def test_ledger_migrates_old_global_candidate_key_schema(tmp_path):
     rows = ledger.conn.execute("PRAGMA table_info(candidate_items)").fetchall()
     pk_columns = [row["name"] for row in sorted(rows, key=lambda row: row["pk"]) if row["pk"]]
 
-    assert pk_columns == ["meeting_key", "candidate_key"]
+    assert pk_columns == ["meeting_key", "content_hash", "interpretation_version", "candidate_key"]
     assert ledger.conn.execute("SELECT COUNT(*) FROM candidate_items").fetchone()[0] == 1
+    assert ledger.conn.execute("SELECT interpretation_version FROM candidate_items").fetchone()[0] == 1
+
+
+def test_ledger_recovers_interrupted_candidate_table_migration(tmp_path):
+    path = tmp_path / "ledger.sqlite"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE candidate_items_legacy (
+          candidate_key TEXT PRIMARY KEY,
+          meeting_key TEXT NOT NULL,
+          content_hash TEXT NOT NULL,
+          stable_id TEXT,
+          kind TEXT NOT NULL,
+          title TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          reason TEXT NOT NULL,
+          confidence TEXT NOT NULL,
+          sensitivity TEXT NOT NULL,
+          source_refs_json TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        INSERT INTO candidate_items_legacy VALUES (
+          'candidate-1', 'granola:note-1', 'hash-1', NULL, 'action_item',
+          'Follow up', 'Follow up with client.', 'Meeting follow-up.',
+          'high', 'normal', '[]', '2026-07-07T00:00:00+00:00'
+        );
+        CREATE TABLE candidate_items (
+          candidate_key TEXT NOT NULL,
+          meeting_key TEXT NOT NULL,
+          content_hash TEXT NOT NULL,
+          interpretation_version INTEGER NOT NULL,
+          stable_id TEXT,
+          kind TEXT NOT NULL,
+          title TEXT NOT NULL,
+          summary TEXT NOT NULL,
+          reason TEXT NOT NULL,
+          confidence TEXT NOT NULL,
+          sensitivity TEXT NOT NULL,
+          source_refs_json TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY(meeting_key, content_hash, interpretation_version, candidate_key)
+        );
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    ledger = IntelligenceLedger(path)
+
+    assert ledger.conn.execute("SELECT COUNT(*) FROM candidate_items").fetchone()[0] == 1
+    assert ledger.conn.execute("SELECT interpretation_version FROM candidate_items").fetchone()[0] == 1
+    assert ledger.conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'candidate_items_legacy'"
+    ).fetchone()[0] == 0
 
 
 def test_candidate_cache_updates_when_content_hash_changes_but_candidate_key_stays_stable(tmp_path):
@@ -949,6 +1267,611 @@ def test_planner_only_creates_safe_candidate_linear_issues():
     assert "<!-- hermes-intel:candidate_key=" in plans[0].body
 
 
+@pytest.mark.parametrize(
+    "leaked_text",
+    [
+        f"Slack token {_fake_slack_secret()}",
+        f"api_key={_fake_model_secret()}",
+        "Authorization: Bearer abcdefghijklmnopqrstuvwxyz123456",
+        "-----BEGIN PRIVATE KEY-----\nsecret material\n-----END PRIVATE KEY-----",
+    ],
+)
+def test_planner_blocks_obvious_secret_leakage_even_when_model_marks_normal(leaked_text):
+    packet = normalize_recording(
+        SourceRecording(
+            provider="granola",
+            external_id="note-1",
+            raw={"id": "note-1", "title": "Roadmap", "transcript": "Discuss the migration."},
+        )
+    )
+    candidate = CandidateItem(
+        kind="action_item",
+        title="Configure integration",
+        summary=leaked_text,
+        reason="Meeting follow-up.",
+        confidence="high",
+        sensitivity="normal",
+        source_refs=(SourceRef(provider="granola", external_id="note-1", timestamp=4),),
+    )
+
+    plans = plan_linear_issues(packet, [candidate], linear_config=IntelligenceLinearConfig(team_key="TRUE"))
+
+    assert plans == []
+
+
+def test_runner_does_not_persist_candidate_with_obvious_secret(tmp_path):
+    raw = {
+        "id": "granola-note-1",
+        "title": "Integration review",
+        "completed_at": "2026-07-07T12:00:00Z",
+        "transcript": [{"text": "Configure the integration."}],
+    }
+    candidate = CandidateItem(
+        kind="action_item",
+        title="Configure integration",
+        summary=f"Use Slack token {_fake_slack_secret()}",
+        reason="Meeting follow-up.",
+        confidence="high",
+        sensitivity="normal",
+        source_refs=(SourceRef(provider="granola", external_id="granola-note-1", timestamp=4),),
+    )
+    ledger = IntelligenceLedger(tmp_path / "ledger.sqlite")
+    runner = IntelligenceRunner(
+        IntelligenceConfig(linear=IntelligenceLinearConfig(team_key="TRUE")),
+        adapters={"granola": FakeAdapter("granola", raw)},
+        interpreter=FakeInterpreter([candidate]),
+        ledger=ledger,
+    )
+
+    result = runner.run_once(sources=("granola",), dry_run=True)
+
+    assert result.planned == 0
+    assert ledger.candidates_for_packet(normalize_recording(SourceRecording("granola", "granola-note-1", raw))) == []
+
+
+def test_runner_rejects_secret_bearing_packet_metadata_before_ledger_write(tmp_path):
+    leaked = _fake_slack_secret()
+    raw = {
+        "id": "granola-note-1",
+        "title": "Integration review",
+        "url": f"https://example.invalid/meeting?token={leaked}",
+        "completed_at": "2026-07-07T12:00:00Z",
+        "transcript": [{"text": "Configure the integration."}],
+    }
+    ledger = IntelligenceLedger(tmp_path / "ledger.sqlite")
+    runner = IntelligenceRunner(
+        IntelligenceConfig(linear=IntelligenceLinearConfig(team_key="TRUE")),
+        adapters={"granola": FakeAdapter("granola", raw)},
+        interpreter=FakeInterpreter([]),
+        ledger=ledger,
+    )
+
+    result = runner.run_once(sources=("granola",), dry_run=True)
+
+    assert result.processed == 0
+    assert result.interpreted == 0
+    assert result.errors == ("granola: blocked secret-like packet metadata",)
+    rows = ledger.conn.execute("SELECT title, source_url FROM source_recordings").fetchall()
+    assert rows == []
+
+
+def test_runner_rejects_secret_bearing_external_id_before_any_sink_or_ledger_write(tmp_path):
+    leaked_id = _fake_slack_secret()
+    raw = {
+        "id": leaked_id,
+        "title": "Integration review",
+        "completed_at": "2026-07-07T12:00:00Z",
+        "transcript": [{"text": "Configure the integration."}],
+    }
+    candidate = CandidateItem(
+        kind="action_item",
+        title="Configure integration",
+        summary="Configure the approved integration.",
+        reason="Meeting follow-up.",
+        confidence="high",
+        sensitivity="normal",
+        source_refs=(SourceRef(provider="granola", external_id="safe-ref", timestamp=4),),
+    )
+    ledger = IntelligenceLedger(tmp_path / "ledger.sqlite")
+    slack = FakeSlackReviewSink()
+    runner = IntelligenceRunner(
+        IntelligenceConfig(
+            linear=IntelligenceLinearConfig(team_key="TRUE"),
+            slack=IntelligenceSlackConfig(channel="C123", review_before_linear=True),
+        ),
+        adapters={"granola": FakeAdapter("granola", raw)},
+        interpreter=FakeInterpreter([candidate]),
+        ledger=ledger,
+        slack_review_sink=slack,
+    )
+
+    result = runner.run_once(sources=("granola",), review_slack=True, dry_run=False, new_only=True)
+
+    assert result.processed == 0
+    assert result.reviewed == 0
+    assert slack.posted == []
+    assert ledger.conn.execute("SELECT COUNT(*) FROM source_recordings").fetchone()[0] == 0
+    assert ledger.conn.execute("SELECT COUNT(*) FROM observed_source_refs").fetchone()[0] == 0
+
+
+def test_runner_removes_unsafe_candidate_rows_from_existing_cache(tmp_path):
+    raw = {
+        "id": "granola-note-1",
+        "title": "Integration review",
+        "completed_at": "2026-07-07T12:00:00Z",
+        "transcript": [{"text": "Configure the integration."}],
+    }
+    packet = normalize_recording(SourceRecording("granola", "granola-note-1", raw))
+    unsafe = CandidateItem(
+        kind="action_item",
+        title="Configure integration",
+        summary=f"api_key={_fake_model_secret()}",
+        reason="Meeting follow-up.",
+        confidence="high",
+        sensitivity="normal",
+        source_refs=(SourceRef(provider="granola", external_id="granola-note-1", timestamp=4),),
+    )
+    ledger = IntelligenceLedger(tmp_path / "ledger.sqlite")
+    ledger.record_packet(packet)
+    ledger.conn.execute(
+        """
+        INSERT INTO candidate_items(
+          candidate_key, meeting_key, content_hash, interpretation_version, stable_id, kind, title,
+          summary, reason, confidence, sensitivity, source_refs_json, created_at
+        ) VALUES (?, ?, ?, 1, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            "legacy-unsafe-key",
+            packet.meeting_key,
+            packet.content_hash,
+            unsafe.kind,
+            unsafe.title,
+            unsafe.summary,
+            unsafe.reason,
+            unsafe.confidence,
+            unsafe.sensitivity,
+            json.dumps([asdict(ref) for ref in unsafe.source_refs], sort_keys=True),
+            "2026-07-07T00:00:00+00:00",
+        ),
+    )
+    ledger.conn.execute(
+        """
+        UPDATE source_recordings
+        SET interpreted_at = '2026-07-07T00:00:00+00:00', interpretation_version = 1,
+            status = 'interpreted'
+        WHERE meeting_key = ?
+        """,
+        (packet.meeting_key,),
+    )
+    ledger.conn.commit()
+    interpreter = FakeInterpreter([])
+    runner = IntelligenceRunner(
+        IntelligenceConfig(linear=IntelligenceLinearConfig(team_key="TRUE")),
+        adapters={"granola": FakeAdapter("granola", raw)},
+        interpreter=interpreter,
+        ledger=ledger,
+    )
+
+    result = runner.run_once(sources=("granola",), dry_run=True)
+
+    assert result.interpreted == 1
+    assert result.reused == 0
+    assert interpreter.calls == 1
+    assert ledger.conn.execute("SELECT COUNT(*) FROM candidate_items").fetchone()[0] == 0
+
+
+def test_runner_purges_preexisting_secret_material_from_ledger(tmp_path):
+    leaked_token = _fake_slack_secret()
+    leaked_key = _fake_model_secret()
+    legacy_packet = normalize_recording(
+        SourceRecording(
+            "granola",
+            "legacy-note",
+            {
+                "id": "legacy-note",
+                "title": f"Legacy integration {leaked_token}",
+                "url": f"https://example.invalid/meeting?token={leaked_token}",
+                "transcript": "Legacy meeting.",
+            },
+        )
+    )
+    safe_raw = {
+        "id": "granola-note-1",
+        "title": "Integration review",
+        "completed_at": "2026-07-07T12:00:00Z",
+        "transcript": [{"text": "Configure the integration."}],
+    }
+    safe_packet = normalize_recording(SourceRecording("granola", "granola-note-1", safe_raw))
+    unsafe_candidate = CandidateItem(
+        kind="action_item",
+        title="Configure integration",
+        summary=f"api_key={leaked_key}",
+        reason="Meeting follow-up.",
+        confidence="high",
+        sensitivity="normal",
+        source_refs=(SourceRef(provider="granola", external_id="granola-note-1", timestamp=4),),
+    )
+    path = tmp_path / "ledger.sqlite"
+    ledger = IntelligenceLedger(path)
+    ledger.conn.execute(
+        """
+        INSERT INTO source_recordings(
+          meeting_key, provider, external_id, content_hash, duplicate_group_key, title,
+          source_url, interpreted_at, interpretation_version, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0, 'seen')
+        """,
+        (
+            legacy_packet.meeting_key,
+            legacy_packet.provider,
+            legacy_packet.external_id,
+            legacy_packet.content_hash,
+            legacy_packet.duplicate_group_key,
+            legacy_packet.title,
+            legacy_packet.source_url,
+        ),
+    )
+    ledger.record_packet(safe_packet)
+    ledger.conn.execute(
+        """
+        INSERT INTO candidate_items(
+          candidate_key, meeting_key, content_hash, interpretation_version, stable_id, kind, title,
+          summary, reason, confidence, sensitivity, source_refs_json, created_at
+        ) VALUES (?, ?, ?, 1, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            "legacy-unsafe-key",
+            safe_packet.meeting_key,
+            safe_packet.content_hash,
+            unsafe_candidate.kind,
+            unsafe_candidate.title,
+            unsafe_candidate.summary,
+            unsafe_candidate.reason,
+            unsafe_candidate.confidence,
+            unsafe_candidate.sensitivity,
+            json.dumps([asdict(ref) for ref in unsafe_candidate.source_refs], sort_keys=True),
+            "2026-07-07T00:00:00+00:00",
+        ),
+    )
+    ledger.conn.commit()
+    runner = IntelligenceRunner(
+        IntelligenceConfig(linear=IntelligenceLinearConfig(team_key="TRUE")),
+        adapters={"granola": FakeAdapter("granola", safe_raw)},
+        interpreter=FakeInterpreter([]),
+        ledger=ledger,
+    )
+
+    result = runner.run_once(sources=("granola",), dry_run=True)
+
+    assert result.errors == ()
+    ledger.close()
+    assert leaked_token.encode() not in path.read_bytes()
+    assert leaked_key.encode() not in path.read_bytes()
+    wal_path = path.with_name(f"{path.name}-wal")
+    if wal_path.exists():
+        wal_bytes = wal_path.read_bytes()
+        assert leaked_token.encode() not in wal_bytes
+        assert leaked_key.encode() not in wal_bytes
+
+
+def test_runner_sanitizes_external_artifacts_before_secure_local_purge(tmp_path):
+    class RemediationSlackSink(FakeSlackReviewSink):
+        def __init__(self):
+            super().__init__()
+            self.sanitized = []
+
+        def sanitize_message(self, external_id):
+            self.sanitized.append(external_id)
+
+    class RemediationLinearSink(FakeLinearSink):
+        def __init__(self):
+            super().__init__()
+            self.sanitized = []
+
+        def sanitize_issue(self, external_id):
+            self.sanitized.append(external_id)
+
+    raw = {
+        "id": "granola-note-1",
+        "title": "Integration review",
+        "completed_at": "2026-07-07T12:00:00Z",
+        "transcript": [{"text": "Configure the integration."}],
+    }
+    packet = normalize_recording(SourceRecording("granola", "granola-note-1", raw))
+    candidate = CandidateItem(
+        kind="action_item",
+        title="Configure integration",
+        summary="Configure the approved integration.",
+        reason="Meeting follow-up.",
+        confidence="high",
+        sensitivity="normal",
+        stable_id="integration-action",
+        source_refs=(SourceRef(provider="granola", external_id="granola-note-1", timestamp=4),),
+    )
+    plan = plan_linear_issues(packet, [candidate], linear_config=IntelligenceLinearConfig(team_key="TRUE"))[0]
+    ledger = IntelligenceLedger(tmp_path / "ledger.sqlite")
+    ledger.record_packet(packet)
+    ledger.record_candidates(packet, [(plan.candidate_key, candidate)])
+    slack_write = SinkWrite("slack_review", plan.candidate_key, "C123:1712345678.000100", None, "created")
+    ledger.record_sink_write(slack_write)
+    ledger.record_review_item(plan, slack_write)
+    ledger.record_sink_write(
+        SinkWrite("linear", plan.candidate_key, "TRUE-123", "https://linear/TRUE-123", "created")
+    )
+    leaked = _fake_slack_secret()
+    ledger.conn.execute(
+        "UPDATE candidate_items SET summary = ? WHERE candidate_key = ?",
+        (leaked, plan.candidate_key),
+    )
+    ledger.conn.execute(
+        "UPDATE review_items SET plan_json = ? WHERE candidate_key = ?",
+        (json.dumps({"summary": leaked}), plan.candidate_key),
+    )
+    ledger.conn.commit()
+    slack = RemediationSlackSink()
+    linear = RemediationLinearSink()
+    runner = IntelligenceRunner(
+        IntelligenceConfig(linear=IntelligenceLinearConfig(team_key="TRUE")),
+        adapters={"granola": FakeAdapter("granola", raw)},
+        interpreter=FakeInterpreter([]),
+        ledger=ledger,
+        linear_sink=linear,
+        slack_review_sink=slack,
+    )
+
+    runner.run_once(sources=("granola",), dry_run=True)
+
+    assert slack.sanitized == ["C123:1712345678.000100"]
+    assert linear.sanitized == ["TRUE-123"]
+    assert ledger.conn.execute("SELECT COUNT(*) FROM review_items").fetchone()[0] == 0
+    assert ledger.conn.execute("SELECT COUNT(*) FROM sink_writes").fetchone()[0] == 0
+    assert ledger.conn.execute("SELECT COUNT(*) FROM candidate_items WHERE summary = ?", (leaked,)).fetchone()[0] == 0
+
+
+def test_remediation_preserves_safe_prior_artifacts_and_forces_current_reinterpretation(tmp_path):
+    class RemediationSlackSink(FakeSlackReviewSink):
+        def __init__(self):
+            super().__init__()
+            self.sanitized = []
+
+        def sanitize_message(self, external_id):
+            self.sanitized.append(external_id)
+
+    class RemediationLinearSink(FakeLinearSink):
+        def __init__(self):
+            super().__init__()
+            self.sanitized = []
+
+        def sanitize_issue(self, external_id):
+            self.sanitized.append(external_id)
+
+    raw = {
+        "id": "granola-note-1",
+        "title": "Integration review",
+        "completed_at": "2026-07-07T12:00:00Z",
+        "transcript": [{"text": "Configure the integration."}],
+    }
+    packet = normalize_recording(SourceRecording("granola", "granola-note-1", raw))
+    safe_candidate = CandidateItem(
+        kind="action_item",
+        title="Configure integration",
+        summary="Configure the approved integration.",
+        reason="Meeting follow-up.",
+        confidence="high",
+        sensitivity="normal",
+        stable_id="integration-action",
+        source_refs=(SourceRef(provider="granola", external_id="granola-note-1", timestamp=4),),
+    )
+    key = candidate_key(packet, safe_candidate)
+    plan = plan_linear_issues(packet, [safe_candidate], linear_config=IntelligenceLinearConfig(team_key="TRUE"))[0]
+    ledger = IntelligenceLedger(tmp_path / "ledger.sqlite")
+    ledger.record_packet(packet)
+    ledger.record_candidates(packet, [(key, safe_candidate)])
+    slack_write = SinkWrite("slack_review", key, "C123:1712345678.000100", None, "created")
+    ledger.record_sink_write(slack_write)
+    ledger.record_review_item(plan, slack_write)
+    ledger.record_sink_write(SinkWrite("linear", key, "TRUE-123", "https://linear/TRUE-123", "created"))
+
+    leaked = _fake_slack_secret()
+    ledger.conn.execute(
+        """
+        INSERT INTO candidate_items(
+          candidate_key, meeting_key, content_hash, interpretation_version, stable_id, kind, title,
+          summary, reason, confidence, sensitivity, source_refs_json, created_at
+        ) VALUES (?, ?, ?, 2, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            key,
+            packet.meeting_key,
+            packet.content_hash,
+            safe_candidate.stable_id,
+            safe_candidate.kind,
+            safe_candidate.title,
+            leaked,
+            safe_candidate.reason,
+            safe_candidate.confidence,
+            safe_candidate.sensitivity,
+            json.dumps([asdict(ref) for ref in safe_candidate.source_refs], sort_keys=True),
+            "2026-07-07T01:00:00+00:00",
+        ),
+    )
+    ledger.conn.execute(
+        """
+        UPDATE source_recordings
+        SET interpreted_at = '2026-07-07T01:00:00+00:00', interpretation_version = 2,
+            status = 'interpreted'
+        WHERE meeting_key = ?
+        """,
+        (packet.meeting_key,),
+    )
+    ledger.conn.commit()
+    slack = RemediationSlackSink()
+    linear = RemediationLinearSink()
+    remediation_runner = IntelligenceRunner(
+        IntelligenceConfig(linear=IntelligenceLinearConfig(team_key="TRUE")),
+        adapters={},
+        interpreter=FakeInterpreter([]),
+        ledger=ledger,
+        linear_sink=linear,
+        slack_review_sink=slack,
+    )
+
+    remediation = remediation_runner.run_once(sources=(), dry_run=True)
+
+    assert remediation.errors == ()
+    assert slack.sanitized == []
+    assert linear.sanitized == []
+    assert ledger.conn.execute("SELECT COUNT(*) FROM candidate_items").fetchone()[0] == 1
+    assert ledger.conn.execute("SELECT interpretation_version FROM candidate_items").fetchone()[0] == 1
+    assert ledger.review_item_for(key) is not None
+    assert ledger.sink_write_for("slack_review", key).external_id == "C123:1712345678.000100"
+    assert ledger.sink_write_for("linear", key).external_id == "TRUE-123"
+    source = ledger.conn.execute(
+        "SELECT interpretation_version, interpreted_at, status FROM source_recordings WHERE meeting_key = ?",
+        (packet.meeting_key,),
+    ).fetchone()
+    assert tuple(source) == (0, None, "seen")
+
+    interpreter = FakeInterpreter([safe_candidate])
+    rerun = IntelligenceRunner(
+        IntelligenceConfig(linear=IntelligenceLinearConfig(team_key="TRUE")),
+        adapters={"granola": FakeAdapter("granola", raw)},
+        interpreter=interpreter,
+        ledger=ledger,
+    ).run_once(sources=("granola",), dry_run=True)
+
+    assert rerun.interpreted == 1
+    assert rerun.reused == 0
+    assert interpreter.calls == 1
+
+
+def test_remediation_links_unsafe_legacy_review_to_populated_sink_lineage(tmp_path):
+    class RemediationSlackSink(FakeSlackReviewSink):
+        def __init__(self):
+            super().__init__()
+            self.sanitized = []
+
+        def sanitize_message(self, external_id):
+            self.sanitized.append(external_id)
+
+    class RemediationLinearSink(FakeLinearSink):
+        def __init__(self):
+            super().__init__()
+            self.sanitized = []
+
+        def sanitize_issue(self, external_id):
+            self.sanitized.append(external_id)
+
+    raw = {
+        "id": "granola-note-1",
+        "title": "Integration review",
+        "completed_at": "2026-07-07T12:00:00Z",
+        "transcript": [{"text": "Configure the integration."}],
+    }
+    packet = normalize_recording(SourceRecording("granola", "granola-note-1", raw))
+    candidate = CandidateItem(
+        kind="action_item",
+        title="Configure integration",
+        summary="Configure the approved integration.",
+        reason="Meeting follow-up.",
+        confidence="high",
+        sensitivity="normal",
+        stable_id="integration-action",
+        source_refs=(SourceRef(provider="granola", external_id="granola-note-1", timestamp=4),),
+    )
+    plan = plan_linear_issues(packet, [candidate], linear_config=IntelligenceLinearConfig(team_key="TRUE"))[0]
+    ledger = IntelligenceLedger(tmp_path / "ledger.sqlite")
+    ledger.record_packet(packet)
+    ledger.record_candidates(packet, [(plan.candidate_key, candidate)])
+    slack_write = SinkWrite("slack_review", plan.candidate_key, "C123:1712345678.000100", None, "created")
+    ledger.record_sink_write(slack_write)
+    ledger.record_review_item(plan, slack_write)
+    ledger.record_sink_write(
+        SinkWrite("linear", plan.candidate_key, "TRUE-123", "https://linear/TRUE-123", "created")
+    )
+    leaked = _fake_slack_secret()
+    ledger.conn.execute(
+        """
+        UPDATE review_items
+        SET meeting_key = NULL, content_hash = NULL, interpretation_version = NULL,
+            plan_json = ?
+        WHERE candidate_key = ?
+        """,
+        (json.dumps({"summary": leaked}), plan.candidate_key),
+    )
+    ledger.conn.commit()
+    slack = RemediationSlackSink()
+    linear = RemediationLinearSink()
+    runner = IntelligenceRunner(
+        IntelligenceConfig(linear=IntelligenceLinearConfig(team_key="TRUE")),
+        adapters={},
+        interpreter=FakeInterpreter([]),
+        ledger=ledger,
+        linear_sink=linear,
+        slack_review_sink=slack,
+    )
+
+    result = runner.run_once(sources=(), dry_run=True)
+
+    assert result.errors == ()
+    assert slack.sanitized == ["C123:1712345678.000100"]
+    assert linear.sanitized == ["TRUE-123"]
+    assert ledger.conn.execute("SELECT COUNT(*) FROM review_items").fetchone()[0] == 0
+    assert ledger.conn.execute("SELECT COUNT(*) FROM sink_writes").fetchone()[0] == 0
+    assert ledger.conn.execute("SELECT COUNT(*) FROM candidate_items").fetchone()[0] == 1
+
+
+def test_runner_preserves_local_audit_pointers_when_external_remediation_fails(tmp_path):
+    class FailingSlackSink(FakeSlackReviewSink):
+        def sanitize_message(self, external_id):
+            raise RuntimeError("Slack unavailable")
+
+    raw = {
+        "id": "granola-note-1",
+        "title": "Integration review",
+        "completed_at": "2026-07-07T12:00:00Z",
+        "transcript": [{"text": "Configure the integration."}],
+    }
+    packet = normalize_recording(SourceRecording("granola", "granola-note-1", raw))
+    candidate = CandidateItem(
+        kind="action_item",
+        title="Configure integration",
+        summary="Configure the approved integration.",
+        reason="Meeting follow-up.",
+        confidence="high",
+        sensitivity="normal",
+        stable_id="integration-action",
+        source_refs=(SourceRef(provider="granola", external_id="granola-note-1", timestamp=4),),
+    )
+    plan = plan_linear_issues(packet, [candidate], linear_config=IntelligenceLinearConfig(team_key="TRUE"))[0]
+    ledger = IntelligenceLedger(tmp_path / "ledger.sqlite")
+    ledger.record_packet(packet)
+    ledger.record_candidates(packet, [(plan.candidate_key, candidate)])
+    write = SinkWrite("slack_review", plan.candidate_key, "C123:1712345678.000100", None, "created")
+    ledger.record_sink_write(write)
+    ledger.record_review_item(plan, write)
+    leaked = _fake_slack_secret()
+    ledger.conn.execute(
+        "UPDATE candidate_items SET summary = ? WHERE candidate_key = ?",
+        (leaked, plan.candidate_key),
+    )
+    ledger.conn.commit()
+    runner = IntelligenceRunner(
+        IntelligenceConfig(linear=IntelligenceLinearConfig(team_key="TRUE")),
+        adapters={"granola": FakeAdapter("granola", raw)},
+        interpreter=FakeInterpreter([]),
+        ledger=ledger,
+        slack_review_sink=FailingSlackSink(),
+    )
+
+    result = runner.run_once(sources=("granola",), dry_run=True)
+
+    assert result.processed == 0
+    assert result.errors == ("sensitive-content remediation failed: Slack unavailable",)
+    assert ledger.conn.execute("SELECT COUNT(*) FROM candidate_items").fetchone()[0] == 1
+    assert ledger.conn.execute("SELECT COUNT(*) FROM review_items").fetchone()[0] == 1
+    assert ledger.conn.execute("SELECT COUNT(*) FROM sink_writes").fetchone()[0] == 1
+
+
 def test_linear_sink_resolves_target_by_team_key_and_fails_closed_on_missing_state():
     calls = []
 
@@ -993,8 +1916,23 @@ def test_linear_sink_uses_existing_marker_before_creating_issue():
 
     def transport(api_key, query, variables):
         calls.append((query, variables))
-        if "issueSearch" in query:
-            return {"issueSearch": {"nodes": [{"identifier": "TRUE-123", "url": "https://linear/TRUE-123"}]}}
+        if "HermesIntelExisting" in query:
+            return {
+                "issues": {
+                    "nodes": [
+                        {
+                            "identifier": "TRUE-122",
+                            "url": "https://linear/TRUE-122",
+                            "description": "Unrelated Hermes issue",
+                        },
+                        {
+                            "identifier": "TRUE-123",
+                            "url": "https://linear/TRUE-123",
+                            "description": "<!-- hermes-intel:candidate_key=candidate-1 -->",
+                        },
+                    ]
+                }
+            }
         raise AssertionError("create path should not be called when marker already exists")
 
     sink = LinearSink(IntelligenceLinearConfig(team_key="TRUE"), api_key="linear-key", transport=transport)
@@ -1004,7 +1942,9 @@ def test_linear_sink_uses_existing_marker_before_creating_issue():
     assert write is not None
     assert write.status == "existing"
     assert write.external_id == "TRUE-123"
-    assert calls[0][1] == {"term": "hermes-intel:candidate_key=candidate-1"}
+    assert calls[0][1] == {"marker": "hermes-intel:candidate_key=candidate-1"}
+    assert "issues(filter: { description: { contains: $marker } }" in calls[0][0]
+    assert "description" in calls[0][0]
 
 
 def test_linear_sink_attaches_configured_labels_when_creating_issue():
@@ -1012,8 +1952,8 @@ def test_linear_sink_attaches_configured_labels_when_creating_issue():
 
     def transport(api_key, query, variables):
         calls.append((query, variables))
-        if "issueSearch" in query:
-            return {"issueSearch": {"nodes": []}}
+        if "HermesIntelExisting" in query:
+            return {"issues": {"nodes": []}}
         if "HermesIntelTarget" in query:
             return {
                 "teams": {
@@ -1060,6 +2000,52 @@ def test_linear_sink_attaches_configured_labels_when_creating_issue():
 
     assert write.external_id == "TRUE-124"
     assert len(calls) == 4
+
+
+def test_linear_sink_sanitizes_and_archives_existing_issue_before_local_purge():
+    calls = []
+
+    def transport(api_key, query, variables):
+        calls.append((query, variables))
+        if "HermesIntelIssueForSanitize" in query:
+            return {"issue": {"id": "issue-uuid", "identifier": "TRUE-123"}}
+        if "HermesIntelSanitize" in query:
+            return {"issueUpdate": {"success": True}}
+        if "HermesIntelArchive" in query:
+            return {"issueArchive": {"success": True}}
+        raise AssertionError(query)
+
+    sink = LinearSink(IntelligenceLinearConfig(team_key="TRUE"), api_key="linear-key", transport=transport)
+
+    sink.sanitize_issue("TRUE-123")
+
+    assert calls[0][1] == {"id": "TRUE-123"}
+    assert calls[1][1] == {
+        "id": "issue-uuid",
+        "input": {
+            "title": "[Removed sensitive meeting candidate]",
+            "description": "Hermes removed this issue because it contained sensitive credential material.",
+        },
+    }
+    assert calls[2][1] == {"id": "issue-uuid"}
+
+
+def test_linear_sink_treats_missing_issue_as_already_sanitized():
+    calls = []
+
+    def transport(api_key, query, variables):
+        calls.append((query, variables))
+        return {"issue": None}
+
+    sink = LinearSink(
+        IntelligenceLinearConfig(team_key="TRUE"),
+        api_key="linear-test",
+        transport=transport,
+    )
+
+    sink.sanitize_issue("TRUE-404")
+
+    assert len(calls) == 1
 
 
 def test_slack_review_sink_posts_interactive_review_message():
@@ -1140,6 +2126,57 @@ def test_slack_review_sink_requires_configured_channel():
         SlackReviewSink(IntelligenceSlackConfig(), bot_token="xoxb-test").post_review(plan)
 
 
+def test_slack_review_sink_sanitizes_existing_message_before_local_purge():
+    calls = []
+
+    def transport(api_key, method, payload):
+        calls.append((method, payload))
+        return {"ok": True, "channel": payload["channel"], "ts": payload["ts"]}
+
+    sink = SlackReviewSink(
+        IntelligenceSlackConfig(channel="C123"),
+        bot_token="xoxb-test",
+        transport=transport,
+    )
+
+    sink.sanitize_message("C123:1712345678.000100")
+
+    assert calls == [
+        (
+            "chat.update",
+            {
+                "channel": "C123",
+                "ts": "1712345678.000100",
+                "text": "Hermes removed this meeting candidate because it contained sensitive credential material.",
+                "blocks": [
+                    {
+                        "type": "context",
+                        "elements": [
+                            {
+                                "type": "mrkdwn",
+                                "text": "Hermes removed this meeting candidate because it contained sensitive credential material.",
+                            }
+                        ],
+                    }
+                ],
+            },
+        )
+    ]
+
+
+def test_slack_review_sink_treats_missing_message_as_already_sanitized():
+    def transport(token, method, payload):
+        raise RuntimeError("Slack API chat.update failed: message_not_found")
+
+    sink = SlackReviewSink(
+        IntelligenceSlackConfig(channel="C123"),
+        bot_token="xoxb-test",
+        transport=transport,
+    )
+
+    sink.sanitize_message("C123:1712345678.000100")
+
+
 def test_llm_interpreter_invokes_internal_worker_with_prompt_on_stdin(monkeypatch):
     calls = []
     monkeypatch.setenv("HERMES_KANBAN_TASK", "TRUE-1")
@@ -1170,6 +2207,78 @@ def test_llm_interpreter_invokes_internal_worker_with_prompt_on_stdin(monkeypatc
     assert calls[0][0][1:3] == ["-m", "hermes_cli.intelligence.interpreter_worker"]
     assert "Follow up." in calls[0][1]["input"]
     assert "HERMES_KANBAN_TASK" not in calls[0][1]["env"]
+
+
+def test_interpreter_worker_requests_ephemeral_isolated_cli(monkeypatch):
+    calls = []
+    monkeypatch.setattr(sys, "stdin", io.StringIO("meeting transcript"))
+    monkeypatch.setattr(sys, "argv", ["interpreter_worker", "--model", "gpt-test", "--provider", "test-provider"])
+
+    import cli as root_cli
+
+    monkeypatch.setattr(root_cli, "main", lambda **kwargs: calls.append(kwargs))
+
+    assert interpreter_worker.main() == 0
+    assert calls == [
+        {
+            "query": "meeting transcript",
+            "toolsets": "none",
+            "model": "gpt-test",
+            "provider": "test-provider",
+            "quiet": True,
+            "ephemeral": True,
+        }
+    ]
+
+
+def test_hermes_cli_ephemeral_mode_disables_session_context_and_persistence(monkeypatch):
+    import cli as root_cli
+    import hermes_state
+
+    class ForbiddenSessionDB:
+        def __init__(self):
+            raise AssertionError("ephemeral interpretation must not initialize SessionDB")
+
+    captured = {}
+
+    class CapturingAgent:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    def forbidden_prefill_load(_path):
+        raise AssertionError("ephemeral interpretation must not load configured prefill files")
+
+    monkeypatch.setattr(hermes_state, "SessionDB", ForbiddenSessionDB)
+    monkeypatch.setattr(root_cli, "AIAgent", CapturingAgent)
+    monkeypatch.setattr(root_cli, "_load_prefill_messages", forbidden_prefill_load)
+
+    cli = root_cli.HermesCLI(
+        model="gpt-test",
+        toolsets=[],
+        provider="openrouter",
+        api_key="test-key",
+        ephemeral=True,
+    )
+    monkeypatch.setattr(cli, "_ensure_runtime_credentials", lambda: True)
+
+    assert cli._session_db is None
+    assert cli._init_agent(
+        model_override="gpt-test",
+        runtime_override={
+            "api_key": "test-key",
+            "base_url": "https://example.invalid/v1",
+            "provider": "openrouter",
+            "api_mode": "chat_completions",
+            "command": None,
+            "args": [],
+        },
+    )
+    assert captured["session_db"] is None
+    assert captured["skip_memory"] is True
+    assert captured["skip_context_files"] is True
+    assert captured["persist_session"] is False
+    assert captured["ephemeral_system_prompt"] is None
+    assert captured["prefill_messages"] is None
 
 
 def test_llm_interpreter_sends_large_meeting_prompt_via_stdin():

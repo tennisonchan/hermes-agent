@@ -5,6 +5,7 @@ from dataclasses import replace
 from .config import IntelligenceLinearConfig
 from .models import CandidateItem, MeetingPacket, PlannedLinearIssue
 from .normalizer import normalize_text, stable_hash
+from .security import candidate_contains_obvious_secret, contains_obvious_secret
 
 
 LINEAR_KINDS = {"action_item", "bug", "feature_request", "reminder"}
@@ -66,6 +67,8 @@ def plan_linear_issues(
             continue
         if candidate.sensitivity == "private":
             continue
+        if candidate_contains_obvious_secret(packet, candidate):
+            continue
         if candidate.confidence == "low":
             continue
         key = candidate_key(packet, candidate)
@@ -109,6 +112,8 @@ def revise_linear_issue(
         summary=normalize_text(summary),
         reason=normalize_text(reason),
     )
+    if contains_obvious_secret(revised_candidate.title, revised_candidate.summary, revised_candidate.reason):
+        raise ValueError("Review fields contain credential or secret material")
     return replace(
         plan,
         title=revised_candidate.title,
