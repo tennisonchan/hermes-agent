@@ -12,6 +12,7 @@ from hermes_constants import get_hermes_home
 from .models import (
     CandidateItem,
     MeetingPacket,
+    MeetingParticipant,
     PlannedLinearIssue,
     ReviewItem,
     SinkWrite,
@@ -920,6 +921,14 @@ def _candidate_from_payload(payload: dict) -> CandidateItem:
 
 
 def _plan_from_payload(payload: dict) -> PlannedLinearIssue:
+    participants = tuple(
+        MeetingParticipant(
+            name=str(item.get("name") or ""),
+            email=str(item.get("email") or ""),
+        )
+        for item in (payload.get("participants") or ())
+        if isinstance(item, dict)
+    )
     return PlannedLinearIssue(
         candidate_key=payload["candidate_key"],
         title=payload["title"],
@@ -930,6 +939,7 @@ def _plan_from_payload(payload: dict) -> PlannedLinearIssue:
         source_external_id=payload.get("source_external_id", ""),
         meeting_title=payload.get("meeting_title", ""),
         source_url=payload.get("source_url"),
+        participants=participants,
     )
 
 

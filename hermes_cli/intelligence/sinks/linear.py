@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import urllib.error
 import urllib.request
 from typing import Any
 
 from hermes_cli.intelligence.config import IntelligenceLinearConfig
-from hermes_cli.intelligence.models import PlannedLinearIssue, SinkWrite
+from hermes_cli.intelligence.models import MeetingParticipant, PlannedLinearIssue, SinkWrite
 
 
 LINEAR_GRAPHQL_URL = "https://api.linear.app/graphql"
@@ -53,27 +54,28 @@ class LinearSink:
         return {"team_id": team.get("id"), "state_id": state.get("id"), "project_id": project_id}
 
     def existing_issue_for_marker(self, candidate_key: str) -> SinkWrite | None:
+        issue = self._existing_issue_for_marker(candidate_key)
+        if issue is None:
+            return None
+        return self._sink_write_for_issue(candidate_key, issue, status="existing")
+
+    def _existing_issue_for_marker(self, candidate_key: str) -> dict[str, Any] | None:
         marker = f"hermes-intel:candidate_key={candidate_key}"
         data = self.transport(self.api_key, _SEARCH_QUERY, {"marker": marker})
         nodes = (((data.get("issues") or {}).get("nodes")) or []) if isinstance(data, dict) else []
         for issue in nodes:
             if marker not in str(issue.get("description") or ""):
                 continue
-            identifier = issue.get("identifier") or issue.get("id")
-            if identifier:
-                return SinkWrite(
-                    sink="linear",
-                    candidate_key=candidate_key,
-                    external_id=str(identifier),
-                    external_url=issue.get("url"),
-                    status="existing",
-                )
+            if issue.get("identifier") or issue.get("id"):
+                return issue
         return None
 
     def create_issue(self, plan: PlannedLinearIssue) -> SinkWrite:
-        existing = self.existing_issue_for_marker(plan.candidate_key)
-        if existing:
-            return existing
+        existing_issue = self._existing_issue_for_marker(plan.candidate_key)
+        if existing_issue:
+            subscriber_ids = self.resolve_subscriber_ids(plan.participants)
+            self._ensure_subscribers(existing_issue, subscriber_ids)
+            return self._sink_write_for_issue(plan.candidate_key, existing_issue, status="existing")
         target = self.validate_target()
         input_payload = {
             "teamId": target["team_id"],
@@ -83,6 +85,9 @@ class LinearSink:
         }
         if target.get("project_id"):
             input_payload["projectId"] = target["project_id"]
+        subscriber_ids = self.resolve_subscriber_ids(plan.participants)
+        if subscriber_ids:
+            input_payload["subscriberIds"] = subscriber_ids
         label_ids = self.resolve_label_ids(target["team_id"], plan.labels)
         if label_ids:
             input_payload["labelIds"] = label_ids
@@ -98,6 +103,103 @@ class LinearSink:
             external_url=issue.get("url"),
             status="created",
         )
+
+    def _ensure_subscribers(self, issue: dict[str, Any], subscriber_ids: list[str]) -> None:
+        if not subscriber_ids:
+            return
+        existing = self._existing_subscriber_ids(issue)
+        merged = existing + [user_id for user_id in subscriber_ids if user_id not in existing]
+        if merged == existing:
+            return
+        issue_id = str(issue.get("id") or "")
+        if not issue_id:
+            raise RuntimeError("Existing Linear issue did not return an issue id for subscriber update")
+        data = self.transport(
+            self.api_key,
+            _UPDATE_SUBSCRIBERS_MUTATION,
+            {"id": issue_id, "input": {"subscriberIds": merged}},
+        )
+        if not ((data.get("issueUpdate") or {}).get("success")):
+            raise RuntimeError("Linear issue subscriber update failed")
+
+    def _existing_subscriber_ids(self, issue: dict[str, Any]) -> list[str]:
+        issue_id = str(issue.get("id") or "")
+        connection = issue.get("subscribers") or {}
+        existing = [str(node.get("id")) for node in (connection.get("nodes") or []) if node.get("id")]
+        page_info = connection.get("pageInfo") or {}
+        while page_info.get("hasNextPage"):
+            after = page_info.get("endCursor")
+            if not issue_id or not after:
+                raise RuntimeError("Linear subscriber pagination did not return an issue id and cursor")
+            data = self.transport(
+                self.api_key,
+                _ISSUE_SUBSCRIBERS_QUERY,
+                {"id": issue_id, "after": after},
+            )
+            connection = (((data.get("issue") or {}).get("subscribers")) or {}) if isinstance(data, dict) else {}
+            for node in connection.get("nodes") or []:
+                user_id = str(node.get("id") or "")
+                if user_id and user_id not in existing:
+                    existing.append(user_id)
+            page_info = connection.get("pageInfo") or {}
+        return existing
+
+    @staticmethod
+    def _sink_write_for_issue(candidate_key: str, issue: dict[str, Any], *, status: str) -> SinkWrite:
+        identifier = issue.get("identifier") or issue.get("id")
+        return SinkWrite(
+            sink="linear",
+            candidate_key=candidate_key,
+            external_id=str(identifier),
+            external_url=issue.get("url"),
+            status=status,
+        )
+
+    def resolve_subscriber_ids(self, participants: tuple[MeetingParticipant, ...]) -> list[str]:
+        if not participants:
+            return []
+        nodes = self._workspace_users()
+        emails: dict[str, set[str]] = {}
+        names: dict[str, set[str]] = {}
+        first_names: dict[str, set[str]] = {}
+        for user in nodes:
+            user_id = str(user.get("id") or "")
+            if not user_id or user.get("active") is False:
+                continue
+            email = _normalize_email(user.get("email"))
+            if email:
+                emails.setdefault(email, set()).add(user_id)
+            for value in (user.get("name"), user.get("displayName")):
+                name = _normalize_name(value)
+                if name:
+                    names.setdefault(name, set()).add(user_id)
+                    first_names.setdefault(name.split(" ", 1)[0], set()).add(user_id)
+
+        matched: list[str] = []
+        for participant in participants:
+            user_id = _unique_match(emails.get(_normalize_email(participant.email)))
+            if user_id is None:
+                participant_name = _normalize_name(participant.name)
+                user_id = _unique_match(names.get(participant_name))
+                if user_id is None and participant_name and not _normalize_email(participant.email):
+                    user_id = _unique_match(first_names.get(participant_name.split(" ", 1)[0]))
+            if user_id and user_id not in matched:
+                matched.append(user_id)
+        return matched
+
+    def _workspace_users(self) -> list[dict[str, Any]]:
+        nodes: list[dict[str, Any]] = []
+        after = None
+        while True:
+            data = self.transport(self.api_key, _USERS_QUERY, {"after": after})
+            connection = (data.get("users") or {}) if isinstance(data, dict) else {}
+            nodes.extend(node for node in (connection.get("nodes") or []) if isinstance(node, dict))
+            page_info = connection.get("pageInfo") or {}
+            if not page_info.get("hasNextPage"):
+                return nodes
+            after = page_info.get("endCursor")
+            if not after:
+                raise RuntimeError("Linear user pagination did not return an end cursor")
 
     def sanitize_issue(self, external_id: str) -> None:
         data = self.transport(self.api_key, _ISSUE_FOR_SANITIZE_QUERY, {"id": external_id})
@@ -170,6 +272,20 @@ def _post_graphql(api_key: str, query: str, variables: dict[str, Any]) -> dict[s
     return payload.get("data") or {}
 
 
+def _normalize_email(value: Any) -> str:
+    return str(value or "").strip().casefold()
+
+
+def _normalize_name(value: Any) -> str:
+    return re.sub(r"\s+", " ", str(value or "")).strip().casefold()
+
+
+def _unique_match(user_ids: set[str] | None) -> str | None:
+    if not user_ids or len(user_ids) != 1:
+        return None
+    return next(iter(user_ids))
+
+
 _TARGET_QUERY = """
 query HermesIntelTarget($teamKey: String!, $stateName: String!) {
   teams(filter: { key: { eq: $teamKey } }, first: 1) {
@@ -186,7 +302,16 @@ query HermesIntelTarget($teamKey: String!, $stateName: String!) {
 _SEARCH_QUERY = """
 query HermesIntelExisting($marker: String!) {
   issues(filter: { description: { contains: $marker } }, first: 10) {
-    nodes { id identifier url description }
+    nodes {
+      id
+      identifier
+      url
+      description
+      subscribers(first: 250) {
+        nodes { id }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
   }
 }
 """
@@ -197,6 +322,32 @@ mutation HermesIntelCreate($input: IssueCreateInput!) {
     success
     issue { id identifier url }
   }
+}
+"""
+
+_USERS_QUERY = """
+query HermesIntelUsers($after: String) {
+  users(first: 250, after: $after, includeDisabled: false) {
+    nodes { id name displayName email active }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+"""
+
+_ISSUE_SUBSCRIBERS_QUERY = """
+query HermesIntelIssueSubscribers($id: String!, $after: String) {
+  issue(id: $id) {
+    subscribers(first: 250, after: $after) {
+      nodes { id }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}
+"""
+
+_UPDATE_SUBSCRIBERS_MUTATION = """
+mutation HermesIntelSubscribers($id: String!, $input: IssueUpdateInput!) {
+  issueUpdate(id: $id, input: $input) { success issue { id } }
 }
 """
 

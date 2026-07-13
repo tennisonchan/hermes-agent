@@ -5,7 +5,7 @@ import json
 import sqlite3
 import sys
 from contextlib import nullcontext
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -26,12 +26,21 @@ from hermes_cli.intelligence.config import (
 from hermes_cli.intelligence.interpreter import LLMInterpreter
 from hermes_cli.intelligence import interpreter_worker
 from hermes_cli.intelligence.ledger import IntelligenceLedger
-from hermes_cli.intelligence.models import CandidateItem, RunResult, SinkWrite, SourceRecording, SourceRecordingRef, SourceRef
+from hermes_cli.intelligence.models import (
+    CandidateItem,
+    MeetingParticipant,
+    PlannedLinearIssue,
+    RunResult,
+    SinkWrite,
+    SourceRecording,
+    SourceRecordingRef,
+    SourceRef,
+)
 from hermes_cli.intelligence.normalizer import normalize_recording
 from hermes_cli.intelligence.planner import candidate_key, plan_linear_issues
 from hermes_cli.intelligence.runner import IntelligenceRunner
 from hermes_cli.intelligence.sinks.linear import LinearSink
-from hermes_cli.intelligence.sinks.slack_review import SlackReviewSink, build_review_blocks
+from hermes_cli.intelligence.sinks.slack_review import SlackReviewSink, build_resolved_blocks, build_review_blocks
 
 
 def _fake_slack_secret() -> str:
@@ -275,6 +284,79 @@ def test_recurring_grain_meetings_use_public_start_datetime_for_distinct_identit
     assert second.started_at == datetime(2026, 7, 14, 12, tzinfo=timezone.utc)
     assert first.duplicate_group_key != second.duplicate_group_key
     assert candidate_key(first, candidate) != candidate_key(second, candidate)
+
+
+def test_linear_plan_preserves_participant_name_and_email_for_later_approval(tmp_path):
+    packet = normalize_recording(
+        SourceRecording(
+            "grain",
+            "grain-recording-1",
+            {
+                "id": "grain-recording-1",
+                "title": "Planning call",
+                "participants": [
+                    {"name": "Melody Example", "email": "melody@example.com"},
+                    {"name": "External Guest", "email": "guest@outside.example"},
+                ],
+                "transcript": [{"text": "Please file the follow-up ticket."}],
+            },
+        )
+    )
+    candidate = CandidateItem(
+        kind="action_item",
+        title="File follow-up ticket",
+        summary="File the follow-up ticket.",
+        reason="The team explicitly requested it.",
+        confidence="high",
+        sensitivity="normal",
+        source_refs=(SourceRef(provider="grain", external_id="grain-recording-1"),),
+    )
+
+    plan = plan_linear_issues(
+        packet,
+        [candidate],
+        linear_config=IntelligenceLinearConfig(team_key="TRUE"),
+    )[0]
+
+    ledger = IntelligenceLedger(tmp_path / "ledger.sqlite")
+    ledger.record_review_item(
+        plan,
+        SinkWrite(
+            sink="slack_review",
+            candidate_key=plan.candidate_key,
+            external_id="C123:1.0",
+            external_url=None,
+        ),
+    )
+    persisted = ledger.review_item_for(plan.candidate_key)
+
+    assert persisted is not None
+    assert asdict(persisted.plan)["participants"] == (
+        {"name": "Melody Example", "email": "melody@example.com"},
+        {"name": "External Guest", "email": "guest@outside.example"},
+    )
+
+
+def test_granola_participants_include_owner_omitted_from_attendees():
+    packet = normalize_recording(
+        SourceRecording(
+            "granola",
+            "granola-note-1",
+            {
+                "id": "granola-note-1",
+                "title": "Planning call",
+                "attendees": [
+                    {"name": "Melody Example", "email": "melody@example.com"},
+                ],
+                "owner": {"name": "Tennison Example", "email": "tennison@example.com"},
+            },
+        )
+    )
+
+    assert tuple(asdict(identity) for identity in packet.participant_identities) == (
+        {"name": "Melody Example", "email": "melody@example.com"},
+        {"name": "Tennison Example", "email": "tennison@example.com"},
+    )
 
 
 def test_runner_reuses_sanitized_candidates_for_unchanged_recording(tmp_path):
@@ -2002,6 +2084,473 @@ def test_linear_sink_attaches_configured_labels_when_creating_issue():
     assert len(calls) == 4
 
 
+def test_linear_sink_subscribes_email_and_unique_name_matches_only():
+    calls = []
+
+    def transport(api_key, query, variables):
+        calls.append((query, variables))
+        if "HermesIntelExisting" in query:
+            return {"issues": {"nodes": []}}
+        if "HermesIntelTarget" in query:
+            return {
+                "teams": {
+                    "nodes": [
+                        {
+                            "id": "team-id",
+                            "states": {"nodes": [{"id": "state-id", "name": "Triage"}]},
+                            "projects": {"nodes": []},
+                        }
+                    ]
+                }
+            }
+        if "HermesIntelUsers" in query:
+            return {
+                "users": {
+                    "nodes": [
+                        {
+                            "id": "user-email",
+                            "name": "Different Display Name",
+                            "displayName": "Different",
+                            "email": "melody@example.com",
+                            "active": True,
+                        },
+                        {
+                            "id": "user-name",
+                            "name": "Noah Example",
+                            "displayName": "Noah Example",
+                            "email": "noah@workspace.example",
+                            "active": True,
+                        },
+                        {
+                            "id": "user-short-name",
+                            "name": "Taylor",
+                            "displayName": "Taylor",
+                            "email": "taylor@workspace.example",
+                            "active": True,
+                        },
+                        {
+                            "id": "user-ambiguous-1",
+                            "name": "Alex Example",
+                            "displayName": "Alex Example",
+                            "email": "alex1@workspace.example",
+                            "active": True,
+                        },
+                        {
+                            "id": "user-ambiguous-2",
+                            "name": "Alex Example",
+                            "displayName": "Alex Example",
+                            "email": "alex2@workspace.example",
+                            "active": True,
+                        },
+                    ]
+                }
+            }
+        if "HermesIntelCreate" in query:
+            assert variables["input"]["subscriberIds"] == [
+                "user-email",
+                "user-name",
+                "user-short-name",
+            ]
+            return {
+                "issueCreate": {
+                    "issue": {
+                        "id": "issue-id",
+                        "identifier": "TRUE-125",
+                        "url": "https://linear/TRUE-125",
+                    }
+                }
+            }
+        raise AssertionError(query)
+
+    packet = normalize_recording(
+        SourceRecording(
+            provider="grain",
+            external_id="recording-1",
+            raw={
+                "id": "recording-1",
+                "title": "Planning call",
+                "participants": [
+                    {"name": "Melody Example", "email": "melody@example.com"},
+                    {"name": "  noah   example  "},
+                    {"name": "Taylor Example"},
+                    {"name": "Alex Example"},
+                    {"name": "External Guest", "email": "guest@outside.example"},
+                ],
+            },
+        )
+    )
+    candidate = CandidateItem(
+        kind="action_item",
+        title="File follow-up ticket",
+        summary="File the follow-up ticket.",
+        reason="The team explicitly requested it.",
+        confidence="high",
+        sensitivity="normal",
+        source_refs=(SourceRef(provider="grain", external_id="recording-1"),),
+    )
+    config = IntelligenceLinearConfig(team_key="TRUE", issue_label_names=())
+    plan = plan_linear_issues(packet, [candidate], linear_config=config)[0]
+
+    write = LinearSink(config, api_key="linear-key", transport=transport).create_issue(plan)
+
+    assert write.external_id == "TRUE-125"
+    assert any("HermesIntelUsers" in query for query, _ in calls)
+
+
+def test_linear_sink_does_not_create_issue_when_subscriber_lookup_fails():
+    create_called = False
+
+    def transport(api_key, query, variables):
+        nonlocal create_called
+        if "HermesIntelExisting" in query:
+            return {"issues": {"nodes": []}}
+        if "HermesIntelTarget" in query:
+            return {
+                "teams": {
+                    "nodes": [
+                        {
+                            "id": "team-id",
+                            "states": {"nodes": [{"id": "state-id", "name": "Triage"}]},
+                            "projects": {"nodes": []},
+                        }
+                    ]
+                }
+            }
+        if "HermesIntelUsers" in query:
+            raise RuntimeError("Linear users unavailable")
+        if "HermesIntelCreate" in query:
+            create_called = True
+        raise AssertionError(query)
+
+    packet = normalize_recording(
+        SourceRecording(
+            provider="grain",
+            external_id="recording-1",
+            raw={
+                "id": "recording-1",
+                "title": "Planning call",
+                "participants": [{"name": "Melody Example", "email": "melody@example.com"}],
+            },
+        )
+    )
+    candidate = CandidateItem(
+        kind="action_item",
+        title="File follow-up ticket",
+        summary="File the follow-up ticket.",
+        reason="The team explicitly requested it.",
+        confidence="high",
+        sensitivity="normal",
+        source_refs=(SourceRef(provider="grain", external_id="recording-1"),),
+    )
+    config = IntelligenceLinearConfig(team_key="TRUE", issue_label_names=())
+    plan = plan_linear_issues(packet, [candidate], linear_config=config)[0]
+
+    with pytest.raises(RuntimeError, match="Linear users unavailable"):
+        LinearSink(config, api_key="linear-key", transport=transport).create_issue(plan)
+
+    assert create_called is False
+
+
+def test_linear_sink_does_not_use_short_name_fallback_when_participant_has_email():
+    def transport(api_key, query, variables):
+        assert "HermesIntelUsers" in query
+        return {
+            "users": {
+                "nodes": [
+                    {
+                        "id": "user-taylor",
+                        "name": "Taylor",
+                        "displayName": "Taylor",
+                        "email": "taylor@workspace.example",
+                        "active": True,
+                    }
+                ]
+            }
+        }
+
+    sink = LinearSink(IntelligenceLinearConfig(team_key="TRUE"), api_key="linear-key", transport=transport)
+
+    matched = sink.resolve_subscriber_ids(
+        (MeetingParticipant(name="Taylor External", email="taylor@outside.example"),)
+    )
+
+    assert matched == []
+
+
+def test_linear_sink_paginates_workspace_users_before_matching_participants():
+    after_values = []
+
+    def transport(api_key, query, variables):
+        assert "HermesIntelUsers" in query
+        after_values.append(variables["after"])
+        if variables["after"] is None:
+            return {
+                "users": {
+                    "nodes": [],
+                    "pageInfo": {"hasNextPage": True, "endCursor": "users-page-2"},
+                }
+            }
+        return {
+            "users": {
+                "nodes": [
+                    {
+                        "id": "user-melody",
+                        "name": "Melody Example",
+                        "displayName": "Melody",
+                        "email": "melody@workspace.example",
+                        "active": True,
+                    }
+                ],
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+            }
+        }
+
+    sink = LinearSink(IntelligenceLinearConfig(team_key="TRUE"), api_key="linear-key", transport=transport)
+
+    matched = sink.resolve_subscriber_ids(
+        (MeetingParticipant(name="Melody Example", email="melody@workspace.example"),)
+    )
+
+    assert matched == ["user-melody"]
+    assert after_values == [None, "users-page-2"]
+
+
+def test_linear_sink_fails_closed_when_user_pagination_cursor_is_missing():
+    sink = LinearSink(
+        IntelligenceLinearConfig(team_key="TRUE"),
+        api_key="linear-key",
+        transport=lambda *_: {
+            "users": {
+                "nodes": [],
+                "pageInfo": {"hasNextPage": True, "endCursor": None},
+            }
+        },
+    )
+
+    with pytest.raises(RuntimeError, match="user pagination did not return an end cursor"):
+        sink.resolve_subscriber_ids((MeetingParticipant(name="Melody Example"),))
+
+
+def test_linear_sink_idempotently_enriches_existing_marker_issue_subscribers():
+    subscriber_ids = ["user-existing"]
+    update_inputs = []
+    update_attempts = 0
+
+    def transport(api_key, query, variables):
+        nonlocal update_attempts
+        if "HermesIntelExisting" in query:
+            return {
+                "issues": {
+                    "nodes": [
+                        {
+                            "id": "issue-id",
+                            "identifier": "TRUE-126",
+                            "url": "https://linear/TRUE-126",
+                            "description": "<!-- hermes-intel:candidate_key=candidate-existing -->",
+                            "subscribers": {"nodes": [{"id": user_id} for user_id in subscriber_ids]},
+                        }
+                    ]
+                }
+            }
+        if "HermesIntelUsers" in query:
+            return {
+                "users": {
+                    "nodes": [
+                        {
+                            "id": "user-melody",
+                            "name": "Melody Example",
+                            "displayName": "Melody Example",
+                            "email": "melody@example.com",
+                            "active": True,
+                        }
+                    ]
+                }
+            }
+        if "HermesIntelSubscribers" in query:
+            update_attempts += 1
+            if update_attempts == 1:
+                raise RuntimeError("subscriber update unavailable")
+            update_inputs.append(variables["input"])
+            subscriber_ids[:] = variables["input"]["subscriberIds"]
+            return {"issueUpdate": {"success": True, "issue": {"id": "issue-id"}}}
+        raise AssertionError(query)
+
+    packet = normalize_recording(
+        SourceRecording(
+            provider="granola",
+            external_id="note-1",
+            raw={
+                "id": "note-1",
+                "title": "Planning call",
+                "attendees": [{"name": "Melody Example", "email": "melody@example.com"}],
+            },
+        )
+    )
+    candidate = CandidateItem(
+        kind="action_item",
+        title="File follow-up ticket",
+        summary="File the follow-up ticket.",
+        reason="The team explicitly requested it.",
+        confidence="high",
+        sensitivity="normal",
+        source_refs=(SourceRef(provider="granola", external_id="note-1"),),
+    )
+    config = IntelligenceLinearConfig(team_key="TRUE", issue_label_names=())
+    original = plan_linear_issues(packet, [candidate], linear_config=config)[0]
+    plan = replace(original, candidate_key="candidate-existing")
+    sink = LinearSink(config, api_key="linear-key", transport=transport)
+
+    with pytest.raises(RuntimeError, match="subscriber update unavailable"):
+        sink.create_issue(plan)
+    first = sink.create_issue(plan)
+    second = sink.create_issue(plan)
+
+    assert first.status == "existing"
+    assert second.status == "existing"
+    assert update_attempts == 2
+    assert update_inputs == [{"subscriberIds": ["user-existing", "user-melody"]}]
+
+
+def test_linear_sink_paginates_existing_subscribers_before_merging():
+    update_input = None
+
+    def transport(api_key, query, variables):
+        nonlocal update_input
+        if "HermesIntelExisting" in query:
+            return {
+                "issues": {
+                    "nodes": [
+                        {
+                            "id": "issue-id",
+                            "identifier": "TRUE-127",
+                            "url": "https://linear/TRUE-127",
+                            "description": "<!-- hermes-intel:candidate_key=candidate-existing -->",
+                            "subscribers": {
+                                "nodes": [{"id": "user-page-1"}],
+                                "pageInfo": {"hasNextPage": True, "endCursor": "subscribers-page-2"},
+                            },
+                        }
+                    ]
+                }
+            }
+        if "HermesIntelIssueSubscribers" in query:
+            assert variables == {"id": "issue-id", "after": "subscribers-page-2"}
+            return {
+                "issue": {
+                    "subscribers": {
+                        "nodes": [{"id": "user-page-2"}],
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    }
+                }
+            }
+        if "HermesIntelUsers" in query:
+            return {
+                "users": {
+                    "nodes": [
+                        {
+                            "id": "user-melody",
+                            "name": "Melody Example",
+                            "displayName": "Melody",
+                            "email": "melody@example.com",
+                            "active": True,
+                        }
+                    ],
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                }
+            }
+        if "HermesIntelSubscribers" in query:
+            update_input = variables["input"]
+            return {"issueUpdate": {"success": True, "issue": {"id": "issue-id"}}}
+        raise AssertionError(query)
+
+    config = IntelligenceLinearConfig(team_key="TRUE", issue_label_names=())
+    participant = MeetingParticipant(name="Melody Example", email="melody@example.com")
+    candidate = CandidateItem(
+        kind="action_item",
+        title="File follow-up ticket",
+        summary="File the follow-up ticket.",
+        reason="The team explicitly requested it.",
+        confidence="high",
+        sensitivity="normal",
+        source_refs=(SourceRef(provider="granola", external_id="note-1"),),
+    )
+    plan = plan_linear_issues(
+        normalize_recording(SourceRecording("granola", "note-1", {"id": "note-1"})),
+        [candidate],
+        linear_config=config,
+    )[0]
+    plan = replace(plan, candidate_key="candidate-existing", participants=(participant,))
+
+    LinearSink(config, api_key="linear-key", transport=transport).create_issue(plan)
+
+    assert update_input == {
+        "subscriberIds": ["user-page-1", "user-page-2", "user-melody"]
+    }
+
+
+def test_linear_sink_fails_closed_when_subscriber_pagination_cursor_is_missing():
+    participant = MeetingParticipant(name="Melody Example", email="melody@example.com")
+    candidate = CandidateItem(
+        kind="action_item",
+        title="File follow-up ticket",
+        summary="File the follow-up ticket.",
+        reason="The team explicitly requested it.",
+        confidence="high",
+        sensitivity="normal",
+        source_refs=(SourceRef(provider="granola", external_id="note-1"),),
+    )
+    plan = PlannedLinearIssue(
+        candidate_key="candidate-existing",
+        title=candidate.title,
+        body="<!-- hermes-intel:candidate_key=candidate-existing -->",
+        labels=(),
+        candidate=candidate,
+        participants=(participant,),
+    )
+
+    def transport(api_key, query, variables):
+        if "HermesIntelExisting" in query:
+            return {
+                "issues": {
+                    "nodes": [
+                        {
+                            "id": "issue-id",
+                            "identifier": "TRUE-128",
+                            "url": "https://linear/TRUE-128",
+                            "description": plan.body,
+                            "subscribers": {
+                                "nodes": [],
+                                "pageInfo": {"hasNextPage": True, "endCursor": None},
+                            },
+                        }
+                    ]
+                }
+            }
+        if "HermesIntelUsers" in query:
+            return {
+                "users": {
+                    "nodes": [
+                        {
+                            "id": "user-melody",
+                            "name": "Melody Example",
+                            "displayName": "Melody",
+                            "email": "melody@example.com",
+                            "active": True,
+                        }
+                    ],
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                }
+            }
+        raise AssertionError(query)
+
+    with pytest.raises(RuntimeError, match="subscriber pagination did not return"):
+        LinearSink(
+            IntelligenceLinearConfig(team_key="TRUE"),
+            api_key="linear-key",
+            transport=transport,
+        ).create_issue(plan)
+
+
 def test_linear_sink_sanitizes_and_archives_existing_issue_before_local_purge():
     calls = []
 
@@ -2168,6 +2717,32 @@ def test_slack_review_blocks_encode_link_metacharacters_and_reject_oversized_url
         "<https://notes.example/note-1%7C%3Chttps://evil.example%7Cclick%3E|Open recording>"
     )
     assert oversized == "*Recording:* granola:note'break (link unavailable)"
+
+
+def test_slack_resolved_blocks_reject_unsafe_linear_url_and_keep_plain_issue_id():
+    blocks = build_resolved_blocks(
+        {"blocks": []},
+        "Approved by Tennison; created",
+        link_url="javascript:alert(1)",
+        link_label="TRUE-42",
+    )
+
+    assert blocks[-1]["elements"][0]["text"] == "Approved by Tennison; created TRUE-42"
+    assert "javascript:" not in blocks[-1]["elements"][0]["text"]
+
+
+def test_slack_resolved_blocks_encode_link_label_delimiter():
+    blocks = build_resolved_blocks(
+        {"blocks": []},
+        "Approved by Tennison; created",
+        link_url="https://linear.example/issue/TRUE-42",
+        link_label="TRUE-42|unexpected",
+    )
+
+    assert blocks[-1]["elements"][0]["text"] == (
+        "Approved by Tennison; created "
+        "<https://linear.example/issue/TRUE-42|TRUE-42&#124;unexpected>"
+    )
 
 
 def test_slack_review_sink_requires_configured_channel():

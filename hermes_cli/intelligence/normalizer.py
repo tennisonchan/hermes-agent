@@ -6,7 +6,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
-from .models import MeetingPacket, SourceRecording, TextBlock, TranscriptBlock
+from .models import MeetingPacket, MeetingParticipant, SourceRecording, TextBlock, TranscriptBlock
 
 
 def parse_datetime(value: Any) -> datetime | None:
@@ -113,20 +113,40 @@ def _extract_note_blocks(raw: dict[str, Any]) -> tuple[TextBlock, ...]:
     return tuple(blocks)
 
 
-def _extract_participants(raw: dict[str, Any]) -> tuple[str, ...]:
+def _extract_participant_identities(raw: dict[str, Any]) -> tuple[MeetingParticipant, ...]:
     source = raw.get("participants") or raw.get("attendees") or []
+    items = list(source) if isinstance(source, list) else []
+    owner = raw.get("owner")
+    if isinstance(owner, (str, dict)):
+        items.append(owner)
+    identities = []
+    seen = set()
+    for item in items:
+        if isinstance(item, str):
+            value = normalize_text(item)
+            name = "" if "@" in value else value
+            email = value.lower() if "@" in value else ""
+        elif isinstance(item, dict):
+            name = normalize_text(item.get("name") or item.get("display_name"))
+            email = normalize_text(item.get("email")).lower()
+        else:
+            continue
+        if not name and not email:
+            continue
+        identity_key = ("email", email) if email else ("name", name.casefold())
+        if identity_key in seen:
+            continue
+        seen.add(identity_key)
+        identities.append(MeetingParticipant(name=name, email=email))
+    return tuple(identities)
+
+
+def _participant_labels(identities: tuple[MeetingParticipant, ...]) -> tuple[str, ...]:
     values = []
-    if isinstance(source, list):
-        for item in source:
-            if isinstance(item, str):
-                name = item
-            elif isinstance(item, dict):
-                name = item.get("name") or item.get("email") or item.get("display_name") or ""
-            else:
-                name = ""
-            normalized = normalize_text(name)
-            if normalized:
-                values.append(normalized)
+    for identity in identities:
+        value = identity.name or identity.email
+        if value:
+            values.append(value)
     return tuple(dict.fromkeys(values))
 
 
@@ -142,7 +162,8 @@ def normalize_recording(recording: SourceRecording) -> MeetingPacket:
     completed = parse_datetime(
         raw.get("completed_at") or raw.get("end_datetime") or raw.get("ended_at") or raw.get("updated_at")
     )
-    participants = _extract_participants(raw)
+    participant_identities = _extract_participant_identities(raw)
+    participants = _participant_labels(participant_identities)
     transcript = _extract_transcript_blocks(raw)
     notes = _extract_note_blocks(raw)
     source_url = normalize_text(
@@ -151,6 +172,7 @@ def normalize_recording(recording: SourceRecording) -> MeetingPacket:
     content_payload = {
         "title": title,
         "participants": participants,
+        "participant_identities": [identity.__dict__ for identity in participant_identities],
         "transcript": [block.__dict__ for block in transcript],
         "notes": [block.__dict__ for block in notes],
     }
@@ -167,4 +189,5 @@ def normalize_recording(recording: SourceRecording) -> MeetingPacket:
         content_hash=stable_hash(content_payload),
         meeting_key=meeting_key(recording.provider, external_id),
         duplicate_group_key=duplicate_group_key(title, started or completed, participants),
+        participant_identities=participant_identities,
     )

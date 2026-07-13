@@ -83,6 +83,7 @@ def plan_linear_issues(
                 source_external_id=packet.external_id,
                 meeting_title=packet.title,
                 source_url=packet.source_url,
+                participants=packet.participant_identities,
             )
         )
     return plans

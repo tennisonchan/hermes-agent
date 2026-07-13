@@ -39,6 +39,12 @@ class SourceRecording:
 
 
 @dataclass(frozen=True)
+class MeetingParticipant:
+    name: str = ""
+    email: str = ""
+
+
+@dataclass(frozen=True)
 class MeetingPacket:
     provider: str
     external_id: str
@@ -52,6 +58,7 @@ class MeetingPacket:
     content_hash: str
     meeting_key: str
     duplicate_group_key: str | None
+    participant_identities: tuple[MeetingParticipant, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -86,6 +93,7 @@ class PlannedLinearIssue:
     source_external_id: str = ""
     meeting_title: str = ""
     source_url: str | None = None
+    participants: tuple[MeetingParticipant, ...] = ()
 
 
 @dataclass(frozen=True)

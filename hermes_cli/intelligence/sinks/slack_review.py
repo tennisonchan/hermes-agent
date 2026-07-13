@@ -186,7 +186,13 @@ def parse_edit_submission(view: dict[str, Any]) -> tuple[dict[str, str], dict[st
     return metadata, fields
 
 
-def build_resolved_blocks(message: dict[str, Any], status: str) -> list[dict[str, Any]]:
+def build_resolved_blocks(
+    message: dict[str, Any],
+    status: str,
+    *,
+    link_url: str | None = None,
+    link_label: str | None = None,
+) -> list[dict[str, Any]]:
     blocks = [block for block in message.get("blocks", []) if block.get("type") == "section"]
     if not blocks:
         blocks = [
@@ -195,10 +201,16 @@ def build_resolved_blocks(message: dict[str, Any], status: str) -> list[dict[str
                 "text": {"type": "mrkdwn", "text": "Hermes meeting candidate"},
             }
         ]
+    rendered_status = _escape(status)
+    safe_url = _safe_slack_url(link_url)
+    if safe_url and link_label:
+        rendered_status = f"{rendered_status} <{safe_url}|{_escape_link_label(link_label)}>"
+    elif link_label:
+        rendered_status = f"{rendered_status} {_escape(link_label)}"
     return blocks + [
         {
             "type": "context",
-            "elements": [{"type": "mrkdwn", "text": _escape(status)}],
+            "elements": [{"type": "mrkdwn", "text": rendered_status}],
         }
     ]
 
@@ -245,6 +257,10 @@ def _post_slack_api(bot_token: str, method: str, payload: dict[str, Any]) -> dic
 
 def _escape(value: str) -> str:
     return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _escape_link_label(value: str) -> str:
+    return _escape(value).replace("|", "&#124;")
 
 
 def _truncate(value: str, limit: int) -> str:
