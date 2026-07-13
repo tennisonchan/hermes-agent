@@ -1471,10 +1471,14 @@ class SlackAdapter(BasePlatformAdapter):
                     "approve",
                     candidate_key,
                 )
-                issue = write.external_id
-                if write.external_url:
-                    issue = f"<{write.external_url}|{issue}>"
-                status = f"Approved by {user.get('name', 'unknown')}; created {issue}"
+                status_prefix = f"Approved by {user.get('name', 'unknown')}; created"
+                status = f"{status_prefix} {write.external_id}"
+                resolved_blocks = build_resolved_blocks(
+                    message,
+                    status_prefix,
+                    link_url=write.external_url,
+                    link_label=write.external_id,
+                )
             elif action_id == REJECT_ACTION_ID:
                 await asyncio.to_thread(
                     self._run_intelligence_operation,
@@ -1482,6 +1486,7 @@ class SlackAdapter(BasePlatformAdapter):
                     candidate_key,
                 )
                 status = f"Rejected by {user.get('name', 'unknown')}"
+                resolved_blocks = build_resolved_blocks(message, status)
             else:
                 raise ValueError(f"Unknown intelligence review action: {action_id}")
 
@@ -1489,7 +1494,7 @@ class SlackAdapter(BasePlatformAdapter):
                 channel=channel_id,
                 ts=message_ts,
                 text=status,
-                blocks=build_resolved_blocks(message, status),
+                blocks=resolved_blocks,
             )
         except Exception as exc:  # noqa: BLE001
             if resolves_review:

@@ -287,6 +287,10 @@ class TestSlackIntelligenceReviewActions:
         assert kwargs["ts"] == "1.0"
         assert "TRUE-42" in kwargs["text"]
         assert all(block["type"] != "actions" for block in kwargs["blocks"])
+        assert kwargs["blocks"][-1]["elements"][0]["text"] == (
+            "Approved by Tennison; created "
+            "<https://linear.app/issue/TRUE-42|TRUE-42>"
+        )
 
     @pytest.mark.asyncio
     async def test_reject_marks_review_without_creating_linear(self, monkeypatch):
@@ -427,6 +431,10 @@ class TestSlackIntelligenceReviewActions:
 
         runner.approve_review.assert_called_once_with("candidate-1")
         client.chat_update.assert_awaited_once()
+        blocks = client.chat_update.call_args.kwargs["blocks"]
+        assert blocks[-1]["elements"][0]["text"] == (
+            "Approved by Tennison; created TRUE-42"
+        )
 
     @pytest.mark.asyncio
     async def test_approve_failure_is_visible_to_reviewer_and_can_be_retried(self, monkeypatch):
@@ -466,7 +474,14 @@ def _make_intelligence_review(
         confidence="high",
         sensitivity="normal",
     )
-    plan = SimpleNamespace(candidate_key="candidate-1", title=title, candidate=candidate)
+    plan = SimpleNamespace(
+        candidate_key="candidate-1",
+        title=title,
+        candidate=candidate,
+        source_url="https://notes.example/recording-1",
+        source_provider="granola",
+        source_external_id="recording-1",
+    )
     return SimpleNamespace(candidate_key="candidate-1", status="pending", plan=plan)
 
 
