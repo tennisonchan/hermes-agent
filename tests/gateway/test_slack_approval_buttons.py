@@ -1,9 +1,11 @@
 """Tests for Slack Block Kit approval buttons and thread context fetching."""
 
 import asyncio
+import json
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -235,6 +237,237 @@ class TestSlackApprovalAction:
         mock_resolve.assert_called_once_with("session-key", "deny")
         update_kwargs = mock_client.chat_update.call_args[1]
         assert "Denied by alice" in update_kwargs["text"]
+
+
+# ===========================================================================
+# Meeting intelligence review actions
+# ===========================================================================
+
+class TestSlackIntelligenceReviewActions:
+    def test_registers_intelligence_actions_and_edit_submission(self):
+        adapter = _make_adapter()
+
+        adapter._register_intelligence_review_handlers()
+
+        action_ids = [call.args[0] for call in adapter._app.action.call_args_list]
+        assert action_ids == [
+            "hermes_intelligence_approve",
+            "hermes_intelligence_edit",
+            "hermes_intelligence_reject",
+        ]
+        adapter._app.view.assert_called_once_with("hermes_intelligence_edit_modal")
+
+    @pytest.mark.asyncio
+    async def test_approve_creates_linear_and_resolves_message(self, monkeypatch):
+        monkeypatch.setenv("SLACK_ALLOWED_USERS", "U1")
+        adapter = _make_adapter()
+        client = adapter._team_clients["T1"]
+        client.chat_update = AsyncMock()
+        runner = MagicMock()
+        runner.approve_review.return_value = SimpleNamespace(
+            candidate_key="candidate-1",
+            external_id="TRUE-42",
+            external_url="https://linear.app/issue/TRUE-42",
+        )
+        ack = AsyncMock()
+        body = {
+            "message": {"ts": "1.0", "blocks": []},
+            "channel": {"id": "C1"},
+            "user": {"id": "U1", "name": "Tennison"},
+        }
+        action = {"action_id": "hermes_intelligence_approve", "value": "candidate-1"}
+
+        with patch("hermes_cli.intelligence.runner.IntelligenceRunner", return_value=runner):
+            await adapter._handle_intelligence_review_action(ack, body, action)
+
+        ack.assert_awaited_once()
+        runner.approve_review.assert_called_once_with("candidate-1")
+        kwargs = client.chat_update.call_args.kwargs
+        assert kwargs["channel"] == "C1"
+        assert kwargs["ts"] == "1.0"
+        assert "TRUE-42" in kwargs["text"]
+        assert all(block["type"] != "actions" for block in kwargs["blocks"])
+
+    @pytest.mark.asyncio
+    async def test_reject_marks_review_without_creating_linear(self, monkeypatch):
+        monkeypatch.setenv("SLACK_ALLOWED_USERS", "U1")
+        adapter = _make_adapter()
+        client = adapter._team_clients["T1"]
+        client.chat_update = AsyncMock()
+        runner = MagicMock()
+        runner.reject_review.return_value = SimpleNamespace(status="rejected")
+        ack = AsyncMock()
+        body = {
+            "message": {"ts": "1.0", "blocks": []},
+            "channel": {"id": "C1"},
+            "user": {"id": "U1", "name": "Tennison"},
+        }
+        action = {"action_id": "hermes_intelligence_reject", "value": "candidate-1"}
+
+        with patch("hermes_cli.intelligence.runner.IntelligenceRunner", return_value=runner):
+            await adapter._handle_intelligence_review_action(ack, body, action)
+
+        runner.reject_review.assert_called_once_with("candidate-1")
+        runner.approve_review.assert_not_called()
+        assert "Rejected" in client.chat_update.call_args.kwargs["text"]
+
+    @pytest.mark.asyncio
+    async def test_edit_opens_prefilled_modal(self, monkeypatch):
+        monkeypatch.setenv("SLACK_ALLOWED_USERS", "U1")
+        adapter = _make_adapter()
+        client = adapter._team_clients["T1"]
+        client.views_open = AsyncMock()
+        runner = MagicMock()
+        runner.ledger.review_item_for.return_value = _make_intelligence_review()
+        ack = AsyncMock()
+        body = {
+            "trigger_id": "trigger-1",
+            "message": {"ts": "1.0", "blocks": []},
+            "channel": {"id": "C1"},
+            "user": {"id": "U1", "name": "Tennison"},
+        }
+        action = {"action_id": "hermes_intelligence_edit", "value": "candidate-1"}
+
+        with patch("hermes_cli.intelligence.runner.IntelligenceRunner", return_value=runner):
+            await adapter._handle_intelligence_review_action(ack, body, action)
+
+        view = client.views_open.call_args.kwargs["view"]
+        assert view["type"] == "modal"
+        assert json.loads(view["private_metadata"]) == {
+            "candidate_key": "candidate-1",
+            "channel": "C1",
+            "ts": "1.0",
+        }
+        assert view["blocks"][0]["element"]["initial_value"] == "Original title"
+
+    @pytest.mark.asyncio
+    async def test_edit_submission_updates_review_message(self, monkeypatch):
+        monkeypatch.setenv("SLACK_ALLOWED_USERS", "U1")
+        adapter = _make_adapter()
+        client = adapter._team_clients["T1"]
+        client.chat_update = AsyncMock()
+        runner = MagicMock()
+        edited = _make_intelligence_review(
+            title="Edited title",
+            summary="Edited summary",
+            reason="Edited reason",
+        )
+        runner.edit_review.return_value = edited
+        ack = AsyncMock()
+        body = {
+            "user": {"id": "U1", "name": "Tennison"},
+            "view": {
+                "private_metadata": json.dumps(
+                    {"candidate_key": "candidate-1", "channel": "C1", "ts": "1.0"}
+                ),
+                "state": {
+                    "values": {
+                        "title": {"value": {"value": "Edited title"}},
+                        "summary": {"value": {"value": "Edited summary"}},
+                        "reason": {"value": {"value": "Edited reason"}},
+                    }
+                },
+            },
+        }
+
+        with patch("hermes_cli.intelligence.runner.IntelligenceRunner", return_value=runner):
+            await adapter._handle_intelligence_edit_submission(ack, body)
+
+        ack.assert_awaited_once()
+        runner.edit_review.assert_called_once_with(
+            "candidate-1",
+            title="Edited title",
+            summary="Edited summary",
+            reason="Edited reason",
+        )
+        kwargs = client.chat_update.call_args.kwargs
+        assert kwargs["text"] == "Hermes meeting candidate: Edited title"
+        assert any(block["type"] == "actions" for block in kwargs["blocks"])
+
+    @pytest.mark.asyncio
+    async def test_review_actions_fail_closed_without_an_allowlist(self, monkeypatch):
+        monkeypatch.delenv("SLACK_ALLOWED_USERS", raising=False)
+        adapter = _make_adapter()
+        ack = AsyncMock()
+        body = {
+            "message": {"ts": "1.0", "blocks": []},
+            "channel": {"id": "C1"},
+            "user": {"id": "U1", "name": "Tennison"},
+        }
+        action = {"action_id": "hermes_intelligence_approve", "value": "candidate-1"}
+
+        with patch("hermes_cli.intelligence.runner.IntelligenceRunner") as runner_cls:
+            await adapter._handle_intelligence_review_action(ack, body, action)
+
+        ack.assert_awaited_once()
+        runner_cls.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_duplicate_approve_click_is_ignored(self, monkeypatch):
+        monkeypatch.setenv("SLACK_ALLOWED_USERS", "U1")
+        adapter = _make_adapter()
+        client = adapter._team_clients["T1"]
+        client.chat_update = AsyncMock()
+        runner = MagicMock()
+        runner.approve_review.return_value = SimpleNamespace(
+            candidate_key="candidate-1",
+            external_id="TRUE-42",
+            external_url=None,
+        )
+        body = {
+            "message": {"ts": "1.0", "blocks": []},
+            "channel": {"id": "C1"},
+            "user": {"id": "U1", "name": "Tennison"},
+        }
+        action = {"action_id": "hermes_intelligence_approve", "value": "candidate-1"}
+
+        with patch("hermes_cli.intelligence.runner.IntelligenceRunner", return_value=runner):
+            await adapter._handle_intelligence_review_action(AsyncMock(), body, action)
+            await adapter._handle_intelligence_review_action(AsyncMock(), body, action)
+
+        runner.approve_review.assert_called_once_with("candidate-1")
+        client.chat_update.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_approve_failure_is_visible_to_reviewer_and_can_be_retried(self, monkeypatch):
+        monkeypatch.setenv("SLACK_ALLOWED_USERS", "U1")
+        adapter = _make_adapter()
+        client = adapter._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock()
+        runner = MagicMock()
+        runner.approve_review.side_effect = RuntimeError("database is locked")
+        body = {
+            "message": {"ts": "1.0", "blocks": []},
+            "channel": {"id": "C1"},
+            "user": {"id": "U1", "name": "Tennison"},
+        }
+        action = {"action_id": "hermes_intelligence_approve", "value": "candidate-1"}
+
+        with patch("hermes_cli.intelligence.runner.IntelligenceRunner", return_value=runner):
+            await adapter._handle_intelligence_review_action(AsyncMock(), body, action)
+            await adapter._handle_intelligence_review_action(AsyncMock(), body, action)
+
+        assert runner.approve_review.call_count == 2
+        assert client.chat_postEphemeral.await_count == 2
+        assert "could not be completed" in client.chat_postEphemeral.call_args.kwargs["text"]
+
+
+def _make_intelligence_review(
+    *,
+    title="Original title",
+    summary="Original summary",
+    reason="Original reason",
+):
+    candidate = SimpleNamespace(
+        kind="action_item",
+        title=title,
+        summary=summary,
+        reason=reason,
+        confidence="high",
+        sensitivity="normal",
+    )
+    plan = SimpleNamespace(candidate_key="candidate-1", title=title, candidate=candidate)
+    return SimpleNamespace(candidate_key="candidate-1", status="pending", plan=plan)
 
 
 # ===========================================================================

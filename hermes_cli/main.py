@@ -7044,6 +7044,14 @@ For more help on a command:
     webhook_parser.set_defaults(func=cmd_webhook)
 
     # =========================================================================
+    # intelligence command - meeting recordings -> reviewed Linear candidates
+    # =========================================================================
+    from hermes_cli.intelligence.cli import build_parser as build_intelligence_parser
+    from hermes_cli.intelligence.cli import cmd_intelligence
+
+    build_intelligence_parser(subparsers, cmd_intelligence=cmd_intelligence)
+
+    # =========================================================================
     # doctor command
     # =========================================================================
     doctor_parser = subparsers.add_parser(

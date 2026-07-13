@@ -1359,6 +1359,22 @@ OPTIONAL_ENV_VARS = {
         "password": True,
         "category": "tool",
     },
+    "GRANOLA_API_KEY": {
+        "description": "Granola API key for intelligence meeting ingress",
+        "prompt": "Granola API key",
+        "url": "https://granola.ai",
+        "password": True,
+        "category": "skill",
+        "advanced": True,
+    },
+    "GRAIN_WORKSPACE_API_KEY": {
+        "description": "Grain workspace API key for intelligence meeting ingress",
+        "prompt": "Grain workspace API key",
+        "url": "https://grain.com",
+        "password": True,
+        "category": "skill",
+        "advanced": True,
+    },
 
     # ── Honcho ──
     "HONCHO_API_KEY": {
