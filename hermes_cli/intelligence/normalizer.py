@@ -136,8 +136,12 @@ def normalize_recording(recording: SourceRecording) -> MeetingPacket:
         raw.get("id") or raw.get("external_id") or raw.get("uuid") or recording.external_id
     )
     title = normalize_text(raw.get("title") or raw.get("name") or raw.get("meeting_title") or "Untitled meeting")
-    started = parse_datetime(raw.get("started_at") or raw.get("start_time") or raw.get("created_at"))
-    completed = parse_datetime(raw.get("completed_at") or raw.get("ended_at") or raw.get("updated_at"))
+    started = parse_datetime(
+        raw.get("started_at") or raw.get("start_datetime") or raw.get("start_time") or raw.get("created_at")
+    )
+    completed = parse_datetime(
+        raw.get("completed_at") or raw.get("end_datetime") or raw.get("ended_at") or raw.get("updated_at")
+    )
     participants = _extract_participants(raw)
     transcript = _extract_transcript_blocks(raw)
     notes = _extract_note_blocks(raw)

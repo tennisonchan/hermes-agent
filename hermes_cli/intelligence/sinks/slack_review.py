@@ -15,6 +15,7 @@ APPROVE_ACTION_ID = "hermes_intelligence_approve"
 EDIT_ACTION_ID = "hermes_intelligence_edit"
 REJECT_ACTION_ID = "hermes_intelligence_reject"
 EDIT_MODAL_CALLBACK_ID = "hermes_intelligence_edit_modal"
+SANITIZED_MESSAGE = "Hermes removed this meeting candidate because it contained sensitive credential material."
 
 
 class SlackReviewSink:
@@ -51,6 +52,30 @@ class SlackReviewSink:
             external_url=f"https://slack.com/app_redirect?channel={channel}&message_ts={ts}",
             status="created",
         )
+
+    def sanitize_message(self, external_id: str) -> None:
+        channel, separator, ts = str(external_id).partition(":")
+        if not separator or not channel or not ts:
+            raise ValueError("Slack review external_id must be channel:timestamp")
+        try:
+            self.transport(
+                self.bot_token,
+                "chat.update",
+                {
+                    "channel": channel,
+                    "ts": ts,
+                    "text": SANITIZED_MESSAGE,
+                    "blocks": [
+                        {
+                            "type": "context",
+                            "elements": [{"type": "mrkdwn", "text": SANITIZED_MESSAGE}],
+                        }
+                    ],
+                },
+            )
+        except RuntimeError as exc:
+            if "message_not_found" not in str(exc):
+                raise
 
 
 def build_review_blocks(plan: PlannedLinearIssue) -> list[dict[str, Any]]:

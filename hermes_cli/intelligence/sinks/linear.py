@@ -11,6 +11,8 @@ from hermes_cli.intelligence.models import PlannedLinearIssue, SinkWrite
 
 
 LINEAR_GRAPHQL_URL = "https://api.linear.app/graphql"
+SANITIZED_ISSUE_TITLE = "[Removed sensitive meeting candidate]"
+SANITIZED_ISSUE_DESCRIPTION = "Hermes removed this issue because it contained sensitive credential material."
 
 
 class LinearSink:
@@ -51,9 +53,12 @@ class LinearSink:
         return {"team_id": team.get("id"), "state_id": state.get("id"), "project_id": project_id}
 
     def existing_issue_for_marker(self, candidate_key: str) -> SinkWrite | None:
-        data = self.transport(self.api_key, _SEARCH_QUERY, {"term": f"hermes-intel:candidate_key={candidate_key}"})
-        nodes = (((data.get("issueSearch") or {}).get("nodes")) or []) if isinstance(data, dict) else []
+        marker = f"hermes-intel:candidate_key={candidate_key}"
+        data = self.transport(self.api_key, _SEARCH_QUERY, {"marker": marker})
+        nodes = (((data.get("issues") or {}).get("nodes")) or []) if isinstance(data, dict) else []
         for issue in nodes:
+            if marker not in str(issue.get("description") or ""):
+                continue
             identifier = issue.get("identifier") or issue.get("id")
             if identifier:
                 return SinkWrite(
@@ -93,6 +98,29 @@ class LinearSink:
             external_url=issue.get("url"),
             status="created",
         )
+
+    def sanitize_issue(self, external_id: str) -> None:
+        data = self.transport(self.api_key, _ISSUE_FOR_SANITIZE_QUERY, {"id": external_id})
+        issue = (data.get("issue") or {}) if isinstance(data, dict) else {}
+        issue_id = issue.get("id")
+        if not issue_id:
+            return
+        updated = self.transport(
+            self.api_key,
+            _SANITIZE_ISSUE_MUTATION,
+            {
+                "id": issue_id,
+                "input": {
+                    "title": SANITIZED_ISSUE_TITLE,
+                    "description": SANITIZED_ISSUE_DESCRIPTION,
+                },
+            },
+        )
+        if not ((updated.get("issueUpdate") or {}).get("success")):
+            raise RuntimeError(f"Linear issue sanitization failed: {external_id}")
+        archived = self.transport(self.api_key, _ARCHIVE_ISSUE_MUTATION, {"id": issue_id})
+        if not ((archived.get("issueArchive") or {}).get("success")):
+            raise RuntimeError(f"Linear issue archive failed: {external_id}")
 
     def resolve_label_ids(self, team_id: str, label_names: tuple[str, ...]) -> list[str]:
         names = [name.strip() for name in label_names if name and name.strip()]
@@ -156,9 +184,9 @@ query HermesIntelTarget($teamKey: String!, $stateName: String!) {
 """
 
 _SEARCH_QUERY = """
-query HermesIntelExisting($term: String!) {
-  issueSearch(term: $term, first: 10) {
-    nodes { id identifier url }
+query HermesIntelExisting($marker: String!) {
+  issues(filter: { description: { contains: $marker } }, first: 10) {
+    nodes { id identifier url description }
   }
 }
 """
@@ -169,6 +197,24 @@ mutation HermesIntelCreate($input: IssueCreateInput!) {
     success
     issue { id identifier url }
   }
+}
+"""
+
+_ISSUE_FOR_SANITIZE_QUERY = """
+query HermesIntelIssueForSanitize($id: String!) {
+  issue(id: $id) { id identifier }
+}
+"""
+
+_SANITIZE_ISSUE_MUTATION = """
+mutation HermesIntelSanitize($id: String!, $input: IssueUpdateInput!) {
+  issueUpdate(id: $id, input: $input) { success }
+}
+"""
+
+_ARCHIVE_ISSUE_MUTATION = """
+mutation HermesIntelArchive($id: String!) {
+  issueArchive(id: $id) { success }
 }
 """
 

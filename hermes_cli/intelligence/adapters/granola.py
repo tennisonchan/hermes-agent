@@ -20,14 +20,18 @@ class GranolaAdapter:
     def list_completed(self, *, since: datetime | None = None, limit: int = 20) -> list[SourceRecordingRef]:
         params = {}
         if since:
-            params["created_after"] = since.astimezone(timezone.utc).isoformat()
+            params["updated_after"] = since.astimezone(timezone.utc).isoformat()
         payload = self.client.get_json("/notes", params)
         refs = []
-        for item in coerce_items(payload)[:limit]:
+        for item in coerce_items(payload):
             external_id = normalize_text(item.get("id") or item.get("external_id") or item.get("uuid"))
             if not external_id:
                 continue
-            completed = parse_datetime(item.get("completed_at") or item.get("updated_at") or item.get("created_at"))
+            # Granola excludes processing notes from this endpoint; updated_at is
+            # required by its public list-note response and is our completion proof.
+            completed = parse_datetime(item.get("updated_at"))
+            if completed is None:
+                continue
             refs.append(
                 SourceRecordingRef(
                     provider=self.source_name,
@@ -36,6 +40,8 @@ class GranolaAdapter:
                     title=normalize_text(item.get("title") or item.get("name")),
                 )
             )
+            if len(refs) >= limit:
+                break
         return refs
 
     def fetch(self, ref: SourceRecordingRef) -> SourceRecording:

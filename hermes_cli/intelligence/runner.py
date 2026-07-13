@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import time
 from contextlib import AbstractContextManager
 from pathlib import Path
@@ -15,8 +16,16 @@ from .models import RunResult
 from .normalizer import normalize_recording
 from .normalizer import normalize_text
 from .planner import candidate_key, plan_linear_issues, revise_linear_issue
+from .security import (
+    candidate_contains_obvious_secret,
+    contains_obvious_secret,
+    planned_issue_contains_obvious_secret,
+)
 from .sinks.linear import LinearSink
 from .sinks.slack_review import SlackReviewSink
+
+
+logger = logging.getLogger(__name__)
 
 
 class IntelligenceRunner:
@@ -52,6 +61,18 @@ class IntelligenceRunner:
     ) -> RunResult:
         processed = interpreted = reused = planned = written = skipped = reviewed = 0
         errors: list[str] = []
+        remediation_error = self._remediate_unsafe_ledger_content()
+        if remediation_error:
+            return RunResult(
+                processed=0,
+                interpreted=0,
+                reused=0,
+                planned=0,
+                written=0,
+                skipped=0,
+                reviewed=0,
+                errors=(remediation_error,),
+            )
         route_to_review = review_slack or (create_linear and self.config.slack.review_before_linear)
         for source in sources:
             adapter = self.adapters.get(source)
@@ -66,8 +87,23 @@ class IntelligenceRunner:
             for ref in refs:
                 if new_only and self.ledger.source_ref_observed(ref):
                     continue
+                if contains_obvious_secret(source, ref.provider, ref.external_id, ref.title):
+                    errors.append(f"{source}: blocked secret-like source metadata")
+                    if new_only and not contains_obvious_secret(source, ref.provider, ref.external_id):
+                        self.ledger.mark_source_ref_observed(ref)
+                    continue
                 try:
                     packet = normalize_recording(adapter.fetch(ref))
+                    if contains_obvious_secret(
+                        packet.provider,
+                        packet.external_id,
+                        packet.title,
+                        packet.source_url,
+                    ):
+                        errors.append(f"{source}: blocked secret-like packet metadata")
+                        if new_only:
+                            self.ledger.mark_source_ref_observed(ref)
+                        continue
                     self.ledger.record_packet(packet)
                     processed += 1
                     use_cache = (
@@ -80,9 +116,16 @@ class IntelligenceRunner:
                         reused += 1
                     else:
                         candidates = self.interpreter.interpret(packet)
+                        interpreted += 1
+                    candidate_count_before_filter = len(candidates)
+                    candidates = [
+                        candidate
+                        for candidate in candidates
+                        if not candidate_contains_obvious_secret(packet, candidate)
+                    ]
+                    if not use_cache or len(candidates) != candidate_count_before_filter:
                         keyed = [(candidate_key(packet, candidate), candidate) for candidate in candidates]
                         self.ledger.record_candidates(packet, keyed)
-                        interpreted += 1
                     issue_plans = plan_linear_issues(packet, candidates, linear_config=self.config.linear)
                     planned += len(issue_plans)
                     if (not create_linear and not route_to_review) or dry_run:
@@ -123,6 +166,23 @@ class IntelligenceRunner:
             errors=tuple(errors),
         )
 
+    def _remediate_unsafe_ledger_content(self) -> str | None:
+        unsafe = self.ledger.find_unsafe_content(contains_obvious_secret)
+        if not unsafe.found:
+            return None
+        try:
+            for artifact in unsafe.external_artifacts:
+                if artifact.sink == "slack_review":
+                    self.slack_review_sink.sanitize_message(artifact.external_id)
+                elif artifact.sink == "linear":
+                    self.linear_sink.sanitize_issue(artifact.external_id)
+                else:
+                    raise RuntimeError(f"unsupported intelligence sink remediation: {artifact.sink}")
+            self.ledger.secure_purge_unsafe_content(unsafe)
+        except Exception as exc:  # noqa: BLE001 - fail closed before processing more recordings.
+            return f"sensitive-content remediation failed: {exc}"
+        return None
+
     def initialize_sources(self, sources: Iterable[str], *, limit: int) -> None:
         """Baseline existing provider items so daemon mode starts with future recordings."""
         for source in sources:
@@ -135,16 +195,35 @@ class IntelligenceRunner:
                 refs = adapter.list_completed(limit=limit)
             except Exception as exc:  # noqa: BLE001
                 raise RuntimeError(f"{source}: baseline failed: {exc}") from exc
-            self.ledger.initialize_source_poll(source, refs)
+            observable_refs = []
+            blocked_count = 0
+            for ref in refs:
+                if contains_obvious_secret(source, ref.provider, ref.external_id, ref.title):
+                    blocked_count += 1
+                    if contains_obvious_secret(source, ref.provider, ref.external_id):
+                        continue
+                observable_refs.append(ref)
+            if blocked_count:
+                logger.warning(
+                    "%s: skipped %d secret-like source reference(s) during baseline",
+                    source,
+                    blocked_count,
+                )
+            self.ledger.initialize_source_poll(source, observable_refs)
 
     def approve_review(self, candidate_key: str):
+        review = self.ledger.review_item_for(candidate_key)
+        if review is None:
+            existing = self.ledger.sink_write_for("linear", candidate_key)
+            if existing:
+                return existing
+            raise RuntimeError(f"Slack review item not found: {candidate_key}")
+        if planned_issue_contains_obvious_secret(review.plan):
+            raise ValueError("review plan contains credential or secret material")
         existing = self.ledger.sink_write_for("linear", candidate_key)
         if existing:
             self.ledger.mark_review_created(candidate_key, existing)
             return existing
-        review = self.ledger.review_item_for(candidate_key)
-        if review is None:
-            raise RuntimeError(f"Slack review item not found: {candidate_key}")
         claimed_existing = self.ledger.claim_review_creation(candidate_key)
         if claimed_existing:
             self.ledger.mark_review_created(candidate_key, claimed_existing)

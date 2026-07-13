@@ -1717,6 +1717,7 @@ class HermesCLI:
         resume: str = None,
         checkpoints: bool = False,
         pass_session_id: bool = False,
+        ephemeral: bool = False,
     ):
         """
         Initialize the Hermes CLI.
@@ -1733,6 +1734,9 @@ class HermesCLI:
             resume: Session ID to resume (restores conversation history from SQLite)
             pass_session_id: Include the session ID in the agent's system prompt
         """
+        # Ephemeral callers must not load user context or create session state.
+        self.ephemeral = ephemeral
+
         # Initialize Rich console
         self.console = Console()
         self.config = CLI_CONFIG
@@ -1872,14 +1876,14 @@ class HermesCLI:
         self.pass_session_id = pass_session_id
         
         # Ephemeral system prompt: env var takes precedence, then config
-        self.system_prompt = (
+        self.system_prompt = "" if self.ephemeral else (
             os.getenv("HERMES_EPHEMERAL_SYSTEM_PROMPT", "")
             or CLI_CONFIG["agent"].get("system_prompt", "")
         )
         self.personalities = CLI_CONFIG["agent"].get("personalities", {})
         
         # Ephemeral prefill messages (few-shot priming, never persisted)
-        self.prefill_messages = _load_prefill_messages(
+        self.prefill_messages = [] if self.ephemeral else _load_prefill_messages(
             CLI_CONFIG["agent"].get("prefill_messages_file", "")
         )
         
@@ -1927,11 +1931,12 @@ class HermesCLI:
         self._prompt_duration: float = 0.0  # frozen duration of last completed turn
         # Initialize SQLite session store early so /title works before first message
         self._session_db = None
-        try:
-            from hermes_state import SessionDB
-            self._session_db = SessionDB()
-        except Exception as e:
-            logger.warning("Failed to initialize SessionDB — session will NOT be indexed for search: %s", e)
+        if not self.ephemeral:
+            try:
+                from hermes_state import SessionDB
+                self._session_db = SessionDB()
+            except Exception as e:
+                logger.warning("Failed to initialize SessionDB — session will NOT be indexed for search: %s", e)
         
         # Deferred title: stored in memory until the session is created in the DB
         self._pending_title: Optional[str] = None
@@ -3139,7 +3144,7 @@ class HermesCLI:
             return False
 
         # Initialize SQLite session store for CLI sessions (if not already done in __init__)
-        if self._session_db is None:
+        if self._session_db is None and not self.ephemeral:
             try:
                 from hermes_state import SessionDB
                 self._session_db = SessionDB()
@@ -3208,8 +3213,8 @@ class HermesCLI:
                 enabled_toolsets=self.enabled_toolsets,
                 verbose_logging=self.verbose,
                 quiet_mode=not self.verbose,
-                ephemeral_system_prompt=self.system_prompt if self.system_prompt else None,
-                prefill_messages=self.prefill_messages or None,
+                ephemeral_system_prompt=None if self.ephemeral else (self.system_prompt or None),
+                prefill_messages=None if self.ephemeral else (self.prefill_messages or None),
                 reasoning_config=self.reasoning_config,
                 service_tier=self.service_tier,
                 request_overrides=request_overrides,
@@ -3222,6 +3227,9 @@ class HermesCLI:
                 session_id=self.session_id,
                 platform="cli",
                 session_db=self._session_db,
+                skip_memory=self.ephemeral,
+                skip_context_files=self.ephemeral,
+                persist_session=not self.ephemeral,
                 clarify_callback=self._clarify_callback,
                 reasoning_callback=self._current_reasoning_callback(),
 
@@ -10572,6 +10580,7 @@ def main(
     w: bool = False,
     checkpoints: bool = False,
     pass_session_id: bool = False,
+    ephemeral: bool = False,
 ):
     """
     Hermes Agent CLI - Interactive AI Assistant
@@ -10681,6 +10690,7 @@ def main(
         resume=resume,
         checkpoints=checkpoints,
         pass_session_id=pass_session_id,
+        ephemeral=ephemeral,
     )
 
     if parsed_skills:

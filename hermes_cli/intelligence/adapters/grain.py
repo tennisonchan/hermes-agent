@@ -24,16 +24,16 @@ class GrainAdapter:
     def list_completed(self, *, since: datetime | None = None, limit: int = 20) -> list[SourceRecordingRef]:
         body: dict[str, Any] = {"include": {"participants": True}}
         if since:
-            body["filter"] = {"updated_after": since.astimezone(timezone.utc).isoformat()}
+            body["filter"] = {"after_datetime": since.astimezone(timezone.utc).isoformat()}
         payload = self.client.post_json("/recordings", body)
         refs = []
-        for item in coerce_items(payload)[:limit]:
+        for item in coerce_items(payload):
             external_id = normalize_text(item.get("id") or item.get("recording_id") or item.get("uuid"))
             if not external_id:
                 continue
-            completed = parse_datetime(
-                item.get("completed_at") or item.get("ended_at") or item.get("end_datetime") or item.get("created_at")
-            )
+            completed = parse_datetime(item.get("end_datetime"))
+            if completed is None:
+                continue
             refs.append(
                 SourceRecordingRef(
                     provider=self.source_name,
@@ -42,6 +42,8 @@ class GrainAdapter:
                     title=normalize_text(item.get("title") or item.get("name")),
                 )
             )
+            if len(refs) >= limit:
+                break
         return refs
 
     def fetch(self, ref: SourceRecordingRef) -> SourceRecording:

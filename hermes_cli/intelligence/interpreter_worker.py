@@ -25,6 +25,7 @@ def main() -> int:
         model=args.model,
         provider=args.provider,
         quiet=True,
+        ephemeral=True,
     )
     return 0
 
