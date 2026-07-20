@@ -4,6 +4,7 @@ import io
 import json
 import sqlite3
 import sys
+import urllib.error
 from contextlib import nullcontext
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
@@ -39,7 +40,7 @@ from hermes_cli.intelligence.models import (
 from hermes_cli.intelligence.normalizer import normalize_recording
 from hermes_cli.intelligence.planner import candidate_key, plan_linear_issues
 from hermes_cli.intelligence.runner import IntelligenceRunner
-from hermes_cli.intelligence.sinks.linear import LinearSink
+from hermes_cli.intelligence.sinks.linear import LinearRateLimitError, LinearSink, _post_graphql
 from hermes_cli.intelligence.sinks.slack_review import SlackReviewSink, build_resolved_blocks, build_review_blocks
 
 
@@ -527,6 +528,100 @@ def test_daemon_baseline_skips_unsafe_title_without_blocking_startup_or_repoll(t
     assert adapter.fetch_calls == 0
     database_dump = "\n".join(ledger.conn.iterdump())
     assert leaked not in database_dump
+
+
+@pytest.mark.parametrize(
+    ("provider", "participant_field"),
+    [
+        ("granola", {"attendees": [{"name": "Someone Else", "email": "else@example.com"}]}),
+        ("grain", {"participants": [{"name": "Someone Else", "email": "else@example.com"}]}),
+        ("granola", {"attendees": [{"name": "Someone Without Email"}]}),
+        ("grain", {"participants": [{"name": "Someone Without Email"}]}),
+    ],
+)
+@pytest.mark.parametrize("review_before_linear", [False, True])
+def test_runner_filters_unattended_meetings_before_interpretation_and_all_sinks(
+    tmp_path,
+    provider,
+    participant_field,
+    review_before_linear,
+):
+    raw = {
+        "id": f"{provider}-unattended",
+        "title": "Someone else's meeting",
+        "completed_at": "2026-07-07T12:00:00Z",
+        "transcript": "Create a follow-up ticket.",
+        **participant_field,
+    }
+    adapter = FakeAdapter(provider, raw)
+    interpreter = PacketAwareInterpreter()
+    linear_sink = FakeLinearSink()
+    slack_sink = FakeSlackReviewSink()
+    runner = IntelligenceRunner(
+        IntelligenceConfig(
+            participant_emails=("me@example.com",),
+            linear=IntelligenceLinearConfig(team_key="TRUE"),
+            slack=IntelligenceSlackConfig(channel="C123", review_before_linear=review_before_linear),
+        ),
+        adapters={provider: adapter},
+        interpreter=interpreter,
+        ledger=IntelligenceLedger(tmp_path / "ledger.sqlite"),
+        linear_sink=linear_sink,
+        slack_review_sink=slack_sink,
+    )
+
+    first = runner.run_once(
+        sources=(provider,),
+        create_linear=True,
+        dry_run=False,
+        new_only=True,
+    )
+    second = runner.run_once(
+        sources=(provider,),
+        create_linear=True,
+        dry_run=False,
+        new_only=True,
+    )
+
+    assert first.processed == 0
+    assert first.interpreted == 0
+    assert second.processed == 0
+    assert adapter.fetch_calls == 1
+    assert interpreter.calls == 0
+    assert linear_sink.created == []
+    assert slack_sink.posted == []
+
+
+@pytest.mark.parametrize("provider,participant_key", [("granola", "attendees"), ("grain", "participants")])
+def test_runner_accepts_attended_meetings_with_trimmed_case_insensitive_email(
+    tmp_path,
+    provider,
+    participant_key,
+):
+    raw = {
+        "id": f"{provider}-attended",
+        "title": "My client meeting",
+        "completed_at": "2026-07-07T12:00:00Z",
+        "transcript": "Create a follow-up ticket.",
+        participant_key: [{"name": "Me", "email": "me@example.com"}],
+    }
+    interpreter = PacketAwareInterpreter()
+    runner = IntelligenceRunner(
+        IntelligenceConfig(
+            participant_emails=("  ME@EXAMPLE.COM  ",),
+            linear=IntelligenceLinearConfig(team_key="TRUE"),
+        ),
+        adapters={provider: FakeAdapter(provider, raw)},
+        interpreter=interpreter,
+        ledger=IntelligenceLedger(tmp_path / "ledger.sqlite"),
+        linear_sink=FakeLinearSink(),
+    )
+
+    result = runner.run_once(sources=(provider,), dry_run=True)
+
+    assert result.processed == 1
+    assert result.interpreted == 1
+    assert interpreter.calls == 1
 
 
 def test_run_daemon_initializes_sources_before_new_only_polling(monkeypatch):
@@ -1993,6 +2088,119 @@ def test_linear_sink_resolves_target_by_team_key_and_fails_closed_on_missing_sta
         missing_state.validate_target()
 
 
+def test_linear_sink_retries_only_typed_rate_limits_with_bounded_delays():
+    attempts = 0
+    sleeps = []
+
+    def transport(api_key, query, variables):
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise LinearRateLimitError("Linear GraphQL rate limited")
+        return {
+            "teams": {
+                "nodes": [
+                    {
+                        "id": "team-id",
+                        "states": {"nodes": [{"id": "state-id", "name": "Triage"}]},
+                        "projects": {"nodes": []},
+                    }
+                ]
+            }
+        }
+
+    sink = LinearSink(
+        IntelligenceLinearConfig(team_key="TRUE"),
+        api_key="linear-key",
+        transport=transport,
+        sleeper=sleeps.append,
+    )
+
+    assert sink.validate_target()["team_id"] == "team-id"
+    assert attempts == 3
+    assert sleeps == [1.0, 2.0]
+
+
+def test_linear_sink_does_not_retry_non_rate_limit_failures():
+    attempts = 0
+
+    def transport(*_):
+        nonlocal attempts
+        attempts += 1
+        raise RuntimeError("invalid request")
+
+    sink = LinearSink(
+        IntelligenceLinearConfig(team_key="TRUE"),
+        api_key="linear-key",
+        transport=transport,
+        sleeper=lambda _: pytest.fail("non-rate-limit failure must not sleep"),
+    )
+
+    with pytest.raises(RuntimeError, match="invalid request"):
+        sink.validate_target()
+    assert attempts == 1
+
+
+def test_linear_sink_stops_after_three_rate_limit_attempts():
+    attempts = 0
+    sleeps = []
+
+    def transport(*_):
+        nonlocal attempts
+        attempts += 1
+        raise LinearRateLimitError("Linear GraphQL rate limited")
+
+    sink = LinearSink(
+        IntelligenceLinearConfig(team_key="TRUE"),
+        api_key="linear-key",
+        transport=transport,
+        sleeper=sleeps.append,
+    )
+
+    with pytest.raises(LinearRateLimitError):
+        sink.validate_target()
+    assert attempts == 3
+    assert sleeps == [1.0, 2.0]
+
+
+def test_linear_transport_classifies_http_rate_limit_errors(monkeypatch):
+    error_payload = json.dumps({"errors": [{"extensions": {"code": "RATELIMITED"}}]}).encode()
+    http_error = urllib.error.HTTPError(
+        "https://api.linear.app/graphql",
+        400,
+        "Bad Request",
+        {},
+        io.BytesIO(error_payload),
+    )
+    monkeypatch.setattr(
+        "hermes_cli.intelligence.sinks.linear.urllib.request.urlopen",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(http_error),
+    )
+
+    with pytest.raises(LinearRateLimitError):
+        _post_graphql("linear-key", "query Test { viewer { id } }", {})
+
+
+def test_linear_transport_classifies_graphql_rate_limit_errors(monkeypatch):
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def read(self):
+            return json.dumps({"errors": [{"extensions": {"code": "RATELIMITED"}}]}).encode()
+
+    monkeypatch.setattr(
+        "hermes_cli.intelligence.sinks.linear.urllib.request.urlopen",
+        lambda *_args, **_kwargs: Response(),
+    )
+
+    with pytest.raises(LinearRateLimitError):
+        _post_graphql("linear-key", "query Test { viewer { id } }", {})
+
+
 def test_linear_sink_uses_existing_marker_before_creating_issue():
     calls = []
 
@@ -2643,7 +2851,9 @@ def test_slack_review_sink_posts_interactive_review_message():
     assert calls[0][2]["channel"] == "C123"
     blocks = calls[0][2]["blocks"]
     assert len(blocks) == 3
-    assert "<https://app.granola.ai/t/notes/note-1|Open recording>" in blocks[0]["text"]["text"]
+    assert blocks[0]["text"]["text"].splitlines()[0] == (
+        "*Recording:* <https://app.granola.ai/t/notes/note-1|Client call>"
+    )
     assert blocks[1]["type"] == "actions"
     assert [element["action_id"] for element in blocks[1]["elements"]] == [
         "hermes_intelligence_approve",
@@ -2679,7 +2889,7 @@ def test_slack_review_blocks_fall_back_to_source_reference_without_valid_url():
 
     text = build_review_blocks(plan)[0]["text"]["text"]
 
-    assert "granola:note-1 (link unavailable)" in text
+    assert text.splitlines()[0] == "*Recording:* Client call (granola:note-1; link unavailable)"
     assert "javascript:" not in text
 
 
@@ -2707,16 +2917,16 @@ def test_slack_review_blocks_encode_link_metacharacters_and_reject_oversized_url
             [candidate],
             linear_config=IntelligenceLinearConfig(team_key="TRUE"),
         )[0]
-        return build_review_blocks(plan)[0]["text"]["text"].splitlines()[1]
+        return build_review_blocks(plan)[0]["text"]["text"].splitlines()[0]
 
     encoded = rendered_recording_line("https://notes.example/note-1|<https://evil.example|click>")
     oversized = rendered_recording_line("https://notes.example/" + "x" * 800, "note`break")
 
     assert encoded == (
         "*Recording:* "
-        "<https://notes.example/note-1%7C%3Chttps://evil.example%7Cclick%3E|Open recording>"
+        "<https://notes.example/note-1%7C%3Chttps://evil.example%7Cclick%3E|Client call>"
     )
-    assert oversized == "*Recording:* granola:note'break (link unavailable)"
+    assert oversized == "*Recording:* Client call (granola:note'break; link unavailable)"
 
 
 def test_slack_resolved_blocks_reject_unsafe_linear_url_and_keep_plain_issue_id():
@@ -2969,6 +3179,7 @@ def test_config_defaults_and_source_resolution_are_fail_closed():
     assert cfg.linear.team_key is None
     assert cfg.slack.channel is None
     assert cfg.slack.review_before_linear is False
+    assert cfg.participant_emails == ()
     assert cfg.poll_interval_seconds == 600
     assert _resolve_sources(SimpleNamespace(source="granola"), cfg, daemon=False) == ("granola",)
     assert _resolve_sources(SimpleNamespace(source=None, all=True), cfg, daemon=False) == ()
@@ -2981,6 +3192,11 @@ def test_config_defaults_and_source_resolution_are_fail_closed():
     )
     assert review_cfg.slack.channel == "C123"
     assert review_cfg.slack.review_before_linear is True
+
+    participant_cfg = load_intelligence_config(
+        {"intelligence": {"participant_emails": [" Me@Example.com ", "me@example.com", ""]}}
+    )
+    assert participant_cfg.participant_emails == ("me@example.com",)
 
     yaml_boolean_cfg = load_intelligence_config({"intelligence": {"linear": {"team_key": True}}})
     assert yaml_boolean_cfg.linear.team_key == "TRUE"

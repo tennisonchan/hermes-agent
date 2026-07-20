@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.request
 from typing import Any
@@ -14,6 +15,11 @@ from hermes_cli.intelligence.models import MeetingParticipant, PlannedLinearIssu
 LINEAR_GRAPHQL_URL = "https://api.linear.app/graphql"
 SANITIZED_ISSUE_TITLE = "[Removed sensitive meeting candidate]"
 SANITIZED_ISSUE_DESCRIPTION = "Hermes removed this issue because it contained sensitive credential material."
+RATE_LIMIT_RETRY_DELAYS = (1.0, 2.0)
+
+
+class LinearRateLimitError(RuntimeError):
+    """Linear rejected a GraphQL request because the authenticated actor is rate limited."""
 
 
 class LinearSink:
@@ -23,16 +29,27 @@ class LinearSink:
         *,
         api_key: str | None = None,
         transport: Any | None = None,
+        sleeper: Any | None = None,
     ):
         self.config = config
         self.api_key = api_key or os.getenv("LINEAR_API_KEY", "")
         self.transport = transport or _post_graphql
+        self.sleeper = sleeper or time.sleep
+
+    def _request(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
+        for delay in (*RATE_LIMIT_RETRY_DELAYS, None):
+            try:
+                return self.transport(self.api_key, query, variables)
+            except LinearRateLimitError:
+                if delay is None:
+                    raise
+                self.sleeper(delay)
+        raise AssertionError("unreachable")
 
     def validate_target(self) -> dict[str, str | None]:
         if not self.config.team_key:
             raise RuntimeError("intelligence.linear.team_key is required for Linear writes")
-        data = self.transport(
-            self.api_key,
+        data = self._request(
             _TARGET_QUERY,
             {"teamKey": self.config.team_key, "stateName": self.config.state_name},
         )
@@ -61,7 +78,7 @@ class LinearSink:
 
     def _existing_issue_for_marker(self, candidate_key: str) -> dict[str, Any] | None:
         marker = f"hermes-intel:candidate_key={candidate_key}"
-        data = self.transport(self.api_key, _SEARCH_QUERY, {"marker": marker})
+        data = self._request(_SEARCH_QUERY, {"marker": marker})
         nodes = (((data.get("issues") or {}).get("nodes")) or []) if isinstance(data, dict) else []
         for issue in nodes:
             if marker not in str(issue.get("description") or ""):
@@ -91,7 +108,7 @@ class LinearSink:
         label_ids = self.resolve_label_ids(target["team_id"], plan.labels)
         if label_ids:
             input_payload["labelIds"] = label_ids
-        data = self.transport(self.api_key, _CREATE_QUERY, {"input": input_payload})
+        data = self._request(_CREATE_QUERY, {"input": input_payload})
         issue = (((data.get("issueCreate") or {}).get("issue")) or {}) if isinstance(data, dict) else {}
         identifier = issue.get("identifier") or issue.get("id")
         if not identifier:
@@ -114,8 +131,7 @@ class LinearSink:
         issue_id = str(issue.get("id") or "")
         if not issue_id:
             raise RuntimeError("Existing Linear issue did not return an issue id for subscriber update")
-        data = self.transport(
-            self.api_key,
+        data = self._request(
             _UPDATE_SUBSCRIBERS_MUTATION,
             {"id": issue_id, "input": {"subscriberIds": merged}},
         )
@@ -131,8 +147,7 @@ class LinearSink:
             after = page_info.get("endCursor")
             if not issue_id or not after:
                 raise RuntimeError("Linear subscriber pagination did not return an issue id and cursor")
-            data = self.transport(
-                self.api_key,
+            data = self._request(
                 _ISSUE_SUBSCRIBERS_QUERY,
                 {"id": issue_id, "after": after},
             )
@@ -191,7 +206,7 @@ class LinearSink:
         nodes: list[dict[str, Any]] = []
         after = None
         while True:
-            data = self.transport(self.api_key, _USERS_QUERY, {"after": after})
+            data = self._request(_USERS_QUERY, {"after": after})
             connection = (data.get("users") or {}) if isinstance(data, dict) else {}
             nodes.extend(node for node in (connection.get("nodes") or []) if isinstance(node, dict))
             page_info = connection.get("pageInfo") or {}
@@ -202,13 +217,12 @@ class LinearSink:
                 raise RuntimeError("Linear user pagination did not return an end cursor")
 
     def sanitize_issue(self, external_id: str) -> None:
-        data = self.transport(self.api_key, _ISSUE_FOR_SANITIZE_QUERY, {"id": external_id})
+        data = self._request(_ISSUE_FOR_SANITIZE_QUERY, {"id": external_id})
         issue = (data.get("issue") or {}) if isinstance(data, dict) else {}
         issue_id = issue.get("id")
         if not issue_id:
             return
-        updated = self.transport(
-            self.api_key,
+        updated = self._request(
             _SANITIZE_ISSUE_MUTATION,
             {
                 "id": issue_id,
@@ -220,7 +234,7 @@ class LinearSink:
         )
         if not ((updated.get("issueUpdate") or {}).get("success")):
             raise RuntimeError(f"Linear issue sanitization failed: {external_id}")
-        archived = self.transport(self.api_key, _ARCHIVE_ISSUE_MUTATION, {"id": issue_id})
+        archived = self._request(_ARCHIVE_ISSUE_MUTATION, {"id": issue_id})
         if not ((archived.get("issueArchive") or {}).get("success")):
             raise RuntimeError(f"Linear issue archive failed: {external_id}")
 
@@ -229,7 +243,9 @@ class LinearSink:
         if not names:
             return []
         try:
-            data = self.transport(self.api_key, _LABELS_QUERY, {"teamId": team_id})
+            data = self._request(_LABELS_QUERY, {"teamId": team_id})
+        except LinearRateLimitError:
+            raise
         except Exception:
             return []
         nodes = (((data.get("team") or {}).get("labels") or {}).get("nodes") or []) if isinstance(data, dict) else []
@@ -246,7 +262,9 @@ class LinearSink:
 
     def _create_label(self, team_id: str, name: str) -> str | None:
         try:
-            data = self.transport(self.api_key, _CREATE_LABEL_QUERY, {"teamId": team_id, "name": name})
+            data = self._request(_CREATE_LABEL_QUERY, {"teamId": team_id, "name": name})
+        except LinearRateLimitError:
+            raise
         except Exception:
             return None
         label = (((data.get("issueLabelCreate") or {}).get("issueLabel")) or {}) if isinstance(data, dict) else {}
@@ -266,10 +284,31 @@ def _post_graphql(api_key: str, query: str, variables: dict[str, Any]) -> dict[s
             payload = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         text = exc.read().decode("utf-8", errors="replace")
+        if _has_rate_limit_error(_parse_json_object(text)):
+            raise LinearRateLimitError("Linear GraphQL rate limited") from exc
         raise RuntimeError(f"Linear GraphQL returned HTTP {exc.code}: {text[:300]}") from exc
     if payload.get("errors"):
+        if _has_rate_limit_error(payload):
+            raise LinearRateLimitError("Linear GraphQL rate limited")
         raise RuntimeError(f"Linear GraphQL errors: {payload['errors']}")
     return payload.get("data") or {}
+
+
+def _parse_json_object(text: str) -> dict[str, Any]:
+    try:
+        payload = json.loads(text)
+    except (TypeError, json.JSONDecodeError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _has_rate_limit_error(payload: dict[str, Any]) -> bool:
+    return any(
+        isinstance(error, dict)
+        and isinstance(error.get("extensions"), dict)
+        and error["extensions"].get("code") == "RATELIMITED"
+        for error in payload.get("errors") or []
+    )
 
 
 def _normalize_email(value: Any) -> str:

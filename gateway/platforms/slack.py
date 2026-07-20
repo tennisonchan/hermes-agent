@@ -1434,6 +1434,7 @@ class SlackAdapter(BasePlatformAdapter):
             build_edit_modal,
             build_resolved_blocks,
         )
+        from hermes_cli.intelligence.sinks.linear import LinearRateLimitError
 
         action_id = str(action.get("action_id") or "")
         candidate_key = str(action.get("value") or "")
@@ -1500,11 +1501,14 @@ class SlackAdapter(BasePlatformAdapter):
             if resolves_review:
                 self._intelligence_review_resolved.discard(resolution_key)
             logger.error("[Slack] Intelligence review action failed: %s", exc, exc_info=True)
+            error_text = "The meeting review action could not be completed. Please try again."
+            if isinstance(exc, LinearRateLimitError):
+                error_text = "Linear is temporarily rate-limited. Please try again shortly."
             try:
                 await client.chat_postEphemeral(
                     channel=channel_id,
                     user=str(user.get("id") or ""),
-                    text="The meeting review action could not be completed. Please try again.",
+                    text=error_text,
                 )
             except Exception as notify_exc:  # noqa: BLE001
                 logger.warning("[Slack] Failed to report intelligence review error: %s", notify_exc)

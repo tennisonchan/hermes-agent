@@ -12,7 +12,7 @@ from .adapters.base import MeetingSourceAdapter
 from .config import IntelligenceConfig
 from .interpreter import CandidateInterpreter, LLMInterpreter
 from .ledger import IntelligenceLedger
-from .models import RunResult
+from .models import MeetingParticipant, RunResult
 from .normalizer import normalize_recording
 from .normalizer import normalize_text
 from .planner import candidate_key, plan_linear_issues, revise_linear_issue
@@ -101,6 +101,10 @@ class IntelligenceRunner:
                         packet.source_url,
                     ):
                         errors.append(f"{source}: blocked secret-like packet metadata")
+                        if new_only:
+                            self.ledger.mark_source_ref_observed(ref)
+                        continue
+                    if not _participant_email_matches(packet.participant_identities, self.config.participant_emails):
                         if new_only:
                             self.ledger.mark_source_ref_observed(ref)
                         continue
@@ -254,6 +258,20 @@ class IntelligenceRunner:
             raise ValueError(f"Review fields cannot be empty: {', '.join(missing)}")
         plan = revise_linear_issue(review.plan, **normalized)
         return self.ledger.update_review_plan(plan)
+
+
+def _participant_email_matches(
+    participants: tuple[MeetingParticipant, ...],
+    configured_emails: tuple[str, ...],
+) -> bool:
+    allowed = {email.strip().casefold() for email in configured_emails if email.strip()}
+    if not allowed:
+        return True
+    return any(
+        participant.email.strip().casefold() in allowed
+        for participant in participants
+        if participant.email.strip()
+    )
 
 
 class FileLock(AbstractContextManager):
