@@ -47,6 +47,7 @@ _ensure_slack_mock()
 
 from gateway.platforms.slack import SlackAdapter
 from gateway.config import Platform, PlatformConfig
+from hermes_cli.intelligence.sinks.linear import LinearRateLimitError
 
 
 def _make_adapter():
@@ -459,6 +460,27 @@ class TestSlackIntelligenceReviewActions:
         assert client.chat_postEphemeral.await_count == 2
         assert "could not be completed" in client.chat_postEphemeral.call_args.kwargs["text"]
 
+    @pytest.mark.asyncio
+    async def test_exhausted_linear_rate_limit_has_specific_retryable_message(self, monkeypatch):
+        monkeypatch.setenv("SLACK_ALLOWED_USERS", "U1")
+        adapter = _make_adapter()
+        client = adapter._team_clients["T1"]
+        client.chat_postEphemeral = AsyncMock()
+        runner = MagicMock()
+        runner.approve_review.side_effect = LinearRateLimitError("Linear GraphQL rate limited")
+        body = {
+            "message": {"ts": "1.0", "blocks": []},
+            "channel": {"id": "C1"},
+            "user": {"id": "U1", "name": "Tennison"},
+        }
+        action = {"action_id": "hermes_intelligence_approve", "value": "candidate-1"}
+
+        with patch("hermes_cli.intelligence.runner.IntelligenceRunner", return_value=runner):
+            await adapter._handle_intelligence_review_action(AsyncMock(), body, action)
+
+        assert "Linear is temporarily rate-limited" in client.chat_postEphemeral.call_args.kwargs["text"]
+        assert "try again" in client.chat_postEphemeral.call_args.kwargs["text"].lower()
+
 
 def _make_intelligence_review(
     *,
@@ -477,6 +499,7 @@ def _make_intelligence_review(
     plan = SimpleNamespace(
         candidate_key="candidate-1",
         title=title,
+        meeting_title="Client onboarding follow-up",
         candidate=candidate,
         source_url="https://notes.example/recording-1",
         source_provider="granola",

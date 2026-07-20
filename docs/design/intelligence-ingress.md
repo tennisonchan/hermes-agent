@@ -72,6 +72,7 @@ intelligence:
   enabled: false
   poll_interval_seconds: 600
   default_sources: ["granola", "grain"]
+  participant_emails: []
   create_linear: false
   linear:
     team_key: null
@@ -111,6 +112,9 @@ Rationale:
   credentials are present.
 - `linear.team_key: null` avoids shipping Truewind-specific defaults in the
   open-source product. A configured team is required before writes.
+- `participant_emails: []` preserves legacy processing. When non-empty, Hermes
+  processes a meeting only when a normalized participant email exactly matches
+  a configured address.
 
 `intelligence.enabled` gates only automatic daemon work. Manual
 `hermes intelligence run` remains available when `enabled: false` so operators
@@ -118,6 +122,15 @@ can test and backfill without enabling automation. `sources.<name>.enabled`
 controls default source selection for `--all` and daemon mode; an explicit
 `--source <name>` manual run may use that source even when its config flag is
 false.
+
+The participant filter is a root intelligence-ingress policy, not a Slack-only
+delivery preference. Hermes trims and case-folds configured and provider email
+addresses, then applies the filter after normalization and the existing
+secret-metadata screen, but before packet persistence, interpretation, caching,
+or any sink. Meetings without a matching email—including meetings whose
+provider payload omits participant email—fail closed. In daemon `new_only`
+mode, filtered source refs are marked observed so they are not fetched again on
+every poll.
 
 ## Module Shape
 
@@ -299,6 +312,14 @@ The Linear sink should use raw Linear GraphQL over HTTPS with `LINEAR_API_KEY`;
 do not depend on Linear MCP for this service path. Tests should inject a fake
 HTTP transport and assert request construction without live network calls.
 
+Linear GraphQL responses whose structured error code is `RATELIMITED` are
+retried at the shared transport boundary with at most three total attempts and
+fixed 1-second then 2-second waits. HTTP error bodies and successful HTTP
+responses with GraphQL `errors` use the same typed classification. Other
+failures are not retried. An exhausted rate limit remains visible and retryable
+from the Slack approval message; the existing approval claim is released so a
+later click can safely try again.
+
 ### Ledger
 
 The ledger stores metadata only under:
@@ -392,6 +413,11 @@ Daemon:
 ```bash
 hermes intelligence daemon --interval 600 --create-linear
 ```
+
+Slack review messages lead with the recording link and use the meeting title
+as the link label, for example `Recording: <url|Client onboarding follow-up>`.
+When no safe HTTP(S) recording URL is available, the same line retains the
+meeting title and provider/source reference while marking the link unavailable.
 
 Daemon must:
 

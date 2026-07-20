@@ -85,8 +85,8 @@ def build_review_blocks(plan: PlannedLinearIssue) -> list[dict[str, Any]]:
     summary = _truncate(candidate.summary, 900)
     reason = _truncate(candidate.reason, 700)
     body = (
-        f"*{_escape(plan.title)}*\n"
         f"{_recording_source_line(plan)}\n"
+        f"*{_escape(plan.title)}*\n"
         f"*Kind:* `{candidate.kind}`  *Confidence:* `{candidate.confidence}`  "
         f"*Sensitivity:* `{candidate.sensitivity}`\n"
         f"*Summary:* {_escape(summary)}\n"
@@ -133,11 +133,15 @@ def build_review_blocks(plan: PlannedLinearIssue) -> list[dict[str, Any]]:
 
 def _recording_source_line(plan: PlannedLinearIssue) -> str:
     source_url = _safe_slack_url(plan.source_url)
+    meeting_title = _escape_link_label(plan.meeting_title or "Untitled meeting")
     if source_url:
-        return f"*Recording:* <{source_url}|Open recording>"
+        return f"*Recording:* <{source_url}|{meeting_title}>"
     provider = _escape_source_reference(plan.source_provider or "unknown")
     external_id = _escape_source_reference(plan.source_external_id or "unknown")
-    return f"*Recording:* {provider}:{external_id} (link unavailable)"
+    return (
+        f"*Recording:* {_escape(plan.meeting_title or 'Untitled meeting')} "
+        f"({provider}:{external_id}; link unavailable)"
+    )
 
 
 def _safe_slack_url(value: str | None) -> str | None:

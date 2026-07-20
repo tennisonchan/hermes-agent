@@ -41,6 +41,7 @@ class IntelligenceConfig:
     enabled: bool = False
     poll_interval_seconds: int = 600
     default_sources: tuple[str, ...] = ("granola", "grain")
+    participant_emails: tuple[str, ...] = ()
     create_linear: bool = False
     linear: IntelligenceLinearConfig = IntelligenceLinearConfig()
     slack: IntelligenceSlackConfig = IntelligenceSlackConfig()
@@ -93,6 +94,11 @@ def _as_str_tuple(value: Any, default: tuple[str, ...]) -> tuple[str, ...]:
     return normalized or default
 
 
+def _as_email_tuple(value: Any) -> tuple[str, ...]:
+    values = _as_str_tuple(value, ())
+    return tuple(dict.fromkeys(item.casefold() for item in values))
+
+
 def load_intelligence_config(raw_config: dict[str, Any] | None = None) -> IntelligenceConfig:
     cfg = raw_config if raw_config is not None else load_config()
     raw = cfg.get("intelligence") if isinstance(cfg, dict) else {}
@@ -135,6 +141,7 @@ def load_intelligence_config(raw_config: dict[str, Any] | None = None) -> Intell
         enabled=_as_bool(raw.get("enabled"), False),
         poll_interval_seconds=_as_int(raw.get("poll_interval_seconds"), 600),
         default_sources=_as_str_tuple(raw.get("default_sources"), ("granola", "grain")),
+        participant_emails=_as_email_tuple(raw.get("participant_emails")),
         create_linear=_as_bool(raw.get("create_linear"), False),
         linear=linear,
         slack=slack,
